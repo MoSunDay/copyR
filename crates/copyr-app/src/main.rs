@@ -4,6 +4,8 @@ pub mod daemon;
 pub mod daemon_state;
 pub mod popup_host;
 pub mod screenshot_flow;
+#[cfg(test)]
+mod soak_tests;
 pub mod ui_host;
 
 use std::process::{Command, Stdio};

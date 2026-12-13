@@ -21,8 +21,8 @@ use copyr_ui::{
 
 use crate::daemon_state::{
     activate_item_by_id, build_live_clipboard_snapshot, copy_items_by_ids,
-    export_item_png_to_pictures, load_thumb_map, policy_from_config, run_daemon_screenshot,
-    set_daemon_storing, DaemonState,
+    export_item_png_to_pictures, policy_from_config, run_daemon_screenshot, set_daemon_storing,
+    sync_thumb_map, DaemonState,
 };
 use crate::popup_host::spawn_prefs_window;
 use crate::screenshot_flow::now_epoch_ms;
@@ -87,24 +87,29 @@ pub fn spawn_main_window(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc::Sen
                     };
                     let mut c = ctx.borrow_mut();
                     c.ui_state.storing_enabled = st.pipeline.storing_enabled;
-                    if c.thumbs.len() != st.history.items.len() {
-                        c.thumbs = load_thumb_map(&st.store_paths, &st.history);
-                    }
+                    sync_thumb_map(&st.store_paths, &st.history, &mut c.thumbs, None);
                     if c.ui_state.show_preview {
                         let vis = visible_items(&c.ui_state, &st.history);
                         if let Some((_, item)) = vis.get(c.ui_state.selected_pos) {
-                            if matches!(item.content, ItemContent::Image { .. })
-                                && !c.full_images.contains_key(&item.content_hash)
-                            {
-                                if let Ok(png) =
-                                    load_image_bytes(&st.store_paths, &item.content_hash)
-                                {
-                                    if let Some(dec) = decode_png_thumb(&png) {
-                                        c.full_images.insert(item.content_hash.clone(), dec);
+                            if matches!(item.content, ItemContent::Image { .. }) {
+                                if !c.full_images.contains_key(&item.content_hash) {
+                                    c.full_images.clear();
+                                    if let Ok(png) =
+                                        load_image_bytes(&st.store_paths, &item.content_hash)
+                                    {
+                                        if let Some(dec) = decode_png_thumb(&png) {
+                                            c.full_images.insert(item.content_hash.clone(), dec);
+                                        }
                                     }
                                 }
+                            } else {
+                                c.full_images.clear();
                             }
+                        } else {
+                            c.full_images.clear();
                         }
+                    } else if !c.full_images.is_empty() {
+                        c.full_images.clear();
                     }
                     c.hits = render_main_window_with_previews(
                         pixmap,

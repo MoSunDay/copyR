@@ -21,7 +21,8 @@ use copyr_ui::{
 };
 
 use crate::daemon_state::{
-    activate_item_by_id, load_thumb_map, run_daemon_screenshot, set_daemon_storing, DaemonState,
+    activate_item_by_id, load_thumb_map_limited, run_daemon_screenshot, set_daemon_storing,
+    DaemonState,
 };
 use crate::ui_host::spawn_main_window;
 
@@ -55,7 +56,8 @@ pub fn spawn_tray_quick_menu(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc:
                 let Ok(st) = shared.lock() else {
                     return;
                 };
-                let t = load_thumb_map(&st.store_paths, &st.history);
+                let t =
+                    load_thumb_map_limited(&st.store_paths, &st.history, st.config.tray.tray_items);
                 (st.config.clone(), st.history.clone(), t)
             };
             let init_state = init_tray_menu_state(&cfg);

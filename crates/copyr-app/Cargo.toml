@@ -23,3 +23,6 @@ copyr-screenshot.workspace = true
 copyr-hotkeys.workspace = true
 copyr-ipc.workspace = true
 copyr-ui.workspace = true
+
+[dev-dependencies]
+tiny-skia.workspace = true

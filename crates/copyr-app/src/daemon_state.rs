@@ -298,18 +298,42 @@ pub fn build_live_clipboard_snapshot(shared: &Arc<Mutex<DaemonState>>) -> Clipbo
     }
 }
 
-/// Load decoded PNG thumbnails for all image items currently in `history`.
-pub fn load_thumb_map(paths: &StorePaths, history: &HistoryState) -> HashMap<String, DecodedThumb> {
-    let mut map = HashMap::new();
-    for item in &history.items {
+/// Incrementally synchronize decoded PNG thumbnails for `history`, pruning evicted entries
+/// and loading only newly added image hashes (zero disk I/O on steady-state redraws).
+pub fn sync_thumb_map(
+    paths: &StorePaths,
+    history: &HistoryState,
+    cache: &mut HashMap<String, DecodedThumb>,
+    limit: Option<usize>,
+) {
+    let mut active_hashes = std::collections::HashSet::new();
+    let iter = history
+        .items
+        .iter()
+        .take(limit.unwrap_or(history.items.len()));
+    for item in iter {
         if matches!(item.content, ItemContent::Image { .. }) {
-            if let Ok(bytes) = load_thumbnail_bytes(paths, &item.content_hash) {
-                if let Some(thumb) = decode_png_thumb(&bytes) {
-                    map.insert(item.content_hash.clone(), thumb);
+            active_hashes.insert(item.content_hash.as_str());
+            if !cache.contains_key(&item.content_hash) {
+                if let Ok(bytes) = load_thumbnail_bytes(paths, &item.content_hash) {
+                    if let Some(thumb) = decode_png_thumb(&bytes) {
+                        cache.insert(item.content_hash.clone(), thumb);
+                    }
                 }
             }
         }
     }
+    cache.retain(|k, _| active_hashes.contains(k.as_str()));
+}
+
+/// Load decoded PNG thumbnails for up to `limit` leading items (fast path for `Alt+S` popup).
+pub fn load_thumb_map_limited(
+    paths: &StorePaths,
+    history: &HistoryState,
+    limit: usize,
+) -> HashMap<String, DecodedThumb> {
+    let mut map = HashMap::new();
+    sync_thumb_map(paths, history, &mut map, Some(limit));
     map
 }
 
