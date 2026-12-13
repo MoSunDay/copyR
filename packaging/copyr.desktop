@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=copyR
+GenericName=Clipboard Manager & Screenshot Tool
+Comment=Pure Rust, Pure Wayland CopyQ-compatible clipboard history and screenshot manager
+Exec=copyr
+Icon=copyr
+Terminal=false
+Categories=Utility;System;
+Keywords=clipboard;history;screenshot;wayland;copyq;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

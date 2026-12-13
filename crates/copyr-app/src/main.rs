@@ -2,6 +2,7 @@
 
 pub mod daemon;
 pub mod daemon_state;
+pub mod migrate;
 pub mod popup_host;
 pub mod screenshot_flow;
 #[cfg(test)]
@@ -23,10 +24,14 @@ use copyr_ipc::{
 use copyr_store::{default_data_dir, load_history, store_paths};
 
 use crate::daemon::run_daemon;
+use crate::migrate::run_import_copyq_cli;
 use crate::screenshot_flow::run_screenshot_workflow;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("import-copyq") {
+        return run_import_copyq_cli(&args[1..]);
+    }
     match parse_cli_args(&args)? {
         CliAction::PrintVersion => {
             println!("copyr {}", env!("CARGO_PKG_VERSION"));
