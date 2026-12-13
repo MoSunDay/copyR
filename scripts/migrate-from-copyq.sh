@@ -114,7 +114,7 @@ for line in lines:
     if in_autostart and re.match(r'^copyq\s*=', stripped):
         out.append("# [migrated-to-copyr] " + line)
         out.append("copyr = copyr\n")
-    elif re.match(r'^(binding|command)_copyq', stripped):
+    elif re.match(r'^(binding|command)_(copyq|screenshot_clip)\b', stripped):
         out.append("# [migrated-to-copyr] " + line)
     else:
         out.append(line)
@@ -123,5 +123,15 @@ PY
 fi
 
 "$BIN" import-copyq --sync-wayfire
+
+# If legacy wayfire binding_screenshot_clip included Shift+Print, preserve it in copyR config and re-sync.
+if [[ -f "$WAYFIRE_INI" ]] && grep -qE '^# \[migrated-to-copyr\] binding_screenshot_clip.*<shift> KEY_(SYSRQ|PRINT)' "$WAYFIRE_INI"; then
+  COPYR_CFG="$CFG_DIR/copyr/config.toml"
+  if [[ -f "$COPYR_CFG" ]] && grep -q '^screenshot = \["Ctrl+Alt+A"\]$' "$COPYR_CFG"; then
+    sed -i 's/^screenshot = \["Ctrl+Alt+A"\]$/screenshot = ["Ctrl+Alt+A", "Shift+Print"]/' "$COPYR_CFG"
+    "$BIN" import-copyq --sync-wayfire >/dev/null || true
+  fi
+fi
+
 echo ""
 echo "Migration complete! Rollback anytime with: scripts/migrate-from-copyq.sh --rollback"
