@@ -38,13 +38,13 @@ pub enum WindowControl {
     Close,
 }
 
-struct ActiveFrame {
-    buffer: wl_buffer::WlBuffer,
-    pool: wl_shm_pool::WlShmPool,
-    _shm: WindowShm,
+pub(crate) struct ActiveFrame {
+    pub buffer: wl_buffer::WlBuffer,
+    pub pool: wl_shm_pool::WlShmPool,
+    pub _shm: WindowShm,
 }
 
-fn destroy_active_frame(frame: Option<ActiveFrame>) {
+pub(crate) fn destroy_active_frame(frame: Option<ActiveFrame>) {
     if let Some(old) = frame {
         old.buffer.destroy();
         old.pool.destroy();
@@ -204,13 +204,13 @@ where
     Ok(())
 }
 
-struct WindowShm {
-    fd: OwnedFd,
+pub(crate) struct WindowShm {
+    pub fd: OwnedFd,
     ptr: NonNull<u8>,
     len: usize,
 }
 
-fn shm_as_mut_slice(shm: &mut WindowShm) -> &mut [u8] {
+pub(crate) fn shm_as_mut_slice(shm: &mut WindowShm) -> &mut [u8] {
     // SAFETY: `ptr` points to `len` valid mmap'd bytes uniquely owned by `shm`.
     unsafe { slice::from_raw_parts_mut(shm.ptr.as_ptr(), shm.len) }
 }
@@ -224,7 +224,7 @@ impl Drop for WindowShm {
     }
 }
 
-fn alloc_window_shm(len: usize) -> Result<WindowShm, UiWindowError> {
+pub(crate) fn alloc_window_shm(len: usize) -> Result<WindowShm, UiWindowError> {
     let name = CString::new("copyr-ui-shm").expect("static");
     // SAFETY: valid NUL-terminated C string passed to Linux `memfd_create`.
     let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };

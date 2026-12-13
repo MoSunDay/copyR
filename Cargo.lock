@@ -361,7 +361,9 @@ dependencies = [
  "tiny-skia",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "xkbcommon",
+ "zbus",
 ]
 
 [[package]]

@@ -15,7 +15,12 @@ pub mod prefs_render;
 pub mod prefs_shortcuts_tab;
 pub mod prefs_state;
 pub mod prefs_tabs;
+pub mod sni_icon;
+pub mod sni_tray;
 pub mod text;
+pub mod tray_menu_model;
+pub mod tray_menu_render;
+pub mod wayland_popup;
 mod wayland_win_input;
 pub mod wayland_win_state;
 pub mod wayland_window;
@@ -27,6 +32,8 @@ mod main_tests;
 mod overlay_tests;
 #[cfg(test)]
 mod prefs_tests;
+#[cfg(test)]
+mod tray_tests;
 
 pub const CRATE_NAME: &str = "copyr-ui";
 
@@ -55,7 +62,21 @@ pub use prefs_model::{
 };
 pub use prefs_render::render_prefs_window;
 pub use prefs_state::reduce_prefs_event;
+pub use sni_icon::{
+    build_sni_icon_pixmaps, build_tray_menu_entries, render_clipboard_icon_argb32,
+    tray_action_for_menu_id, TrayAction, TrayMenuEntry,
+};
+pub use sni_tray::{
+    shutdown_sni_tray, sni_bus_name, spawn_sni_tray, update_sni_storing_state, SniTrayError,
+    SniTrayHandle,
+};
 pub use text::{draw_text_line, measure_text, system_font_chain};
+pub use tray_menu_model::{
+    init_tray_menu_state, reduce_tray_menu_event, tray_popup_height, tray_row_height,
+    tray_visible_items, TrayMenuCommand, TrayMenuEvent, TrayMenuState,
+};
+pub use tray_menu_render::render_tray_menu;
+pub use wayland_popup::run_wayland_popup;
 pub use wayland_win_state::WindowInputEvent;
 pub use wayland_window::{run_wayland_window, UiWindowError, WindowControl};
 pub use widgets::{draw_button, draw_input_box, draw_stepper_row, draw_toggle_row};

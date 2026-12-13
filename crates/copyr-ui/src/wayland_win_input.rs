@@ -19,6 +19,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
 };
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 use xkbcommon::xkb;
 
 use crate::wayland_win_state::{current_modifiers, WinState, WindowInputEvent};
@@ -182,6 +183,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WinState {
                     }
                 }
             }
+            wl_keyboard::Event::Leave { .. } => {
+                state.pending_events.push(WindowInputEvent::Unfocused);
+            }
             _ => {}
         }
     }
@@ -253,4 +257,5 @@ noop_win_dispatch!(
     ZxdgDecorationManagerV1,
     ZxdgToplevelDecorationV1,
     ZwpTextInputManagerV3,
+    ZwlrLayerShellV1,
 );

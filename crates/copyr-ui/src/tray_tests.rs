@@ -1,0 +1,151 @@
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::mpsc;
+
+use copyr_config::default_config;
+use copyr_core::{
+    default_history_policy, empty_history, hash_image_png, image_draft_from_png, push_item,
+    text_draft, ItemSource,
+};
+use copyr_hotkeys::{default_app_shortcut_table, parse_shortcut};
+use image::{ImageFormat, Rgba, RgbaImage};
+use tiny_skia::Pixmap;
+
+use super::*;
+
+fn sample_png(w: u32, h: u32) -> Vec<u8> {
+    let mut img = RgbaImage::new(w, h);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = Rgba([(x % 255) as u8, 120, (y % 255) as u8, 255]);
+    }
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png).expect("png");
+    buf.into_inner()
+}
+
+#[test]
+fn tray_menu_quick_select_filter_and_hidpi_screenshot_thumb_render() {
+    let policy = default_history_policy();
+    let table = default_app_shortcut_table();
+    let png = sample_png(96, 64);
+    let hash = hash_image_png(&png);
+
+    let h = push_item(
+        &empty_history(),
+        text_draft("alpha rust note", ItemSource::Clipboard),
+        &policy,
+        10,
+    )
+    .state;
+    let h = push_item(
+        &h,
+        image_draft_from_png(&png, 96, 64, ItemSource::Screenshot),
+        &policy,
+        20,
+    )
+    .state;
+
+    let s0 = init_tray_menu_state(&default_config());
+    // Pressing '1' activates top screenshot item immediately with paste enabled.
+    let (_, cmd1) = reduce_tray_menu_event(
+        &s0,
+        &h,
+        TrayMenuEvent::KeyPressed {
+            shortcut: parse_shortcut("1").unwrap(),
+            typed_char: Some('1'),
+        },
+        &table,
+    );
+    assert_eq!(
+        cmd1,
+        Some(TrayMenuCommand::ActivateItem {
+            item_id: 2,
+            paste: true
+        })
+    );
+
+    // Typing 'z' (or 'r') filters to text item; 'u' matches only "alpha rust note".
+    let (s1, cmd_f) = reduce_tray_menu_event(
+        &s0,
+        &h,
+        TrayMenuEvent::KeyPressed {
+            shortcut: parse_shortcut("U").unwrap(),
+            typed_char: Some('u'),
+        },
+        &table,
+    );
+    assert_eq!(cmd_f, None);
+    assert_eq!(tray_visible_items(&s1, &h).len(), 1);
+    let (_, cmd_enter) = reduce_tray_menu_event(
+        &s1,
+        &h,
+        TrayMenuEvent::KeyPressed {
+            shortcut: parse_shortcut("Enter").unwrap(),
+            typed_char: None,
+        },
+        &table,
+    );
+    assert_eq!(
+        cmd_enter,
+        Some(TrayMenuCommand::ActivateItem {
+            item_id: 1,
+            paste: true
+        })
+    );
+
+    // Unfocused closes immediately.
+    let (_, cmd_blur) = reduce_tray_menu_event(&s0, &h, TrayMenuEvent::Unfocused, &table);
+    assert_eq!(cmd_blur, Some(TrayMenuCommand::Close));
+
+    // Render 1.5x HiDPI compact popup with screenshot thumbnail.
+    let mut thumbs = HashMap::new();
+    thumbs.insert(hash, decode_png_thumb(&png).expect("thumb"));
+    let vis = tray_visible_items(&s0, &h);
+    let pop_h = tray_popup_height(&vis, s0.show_images);
+    let scale = 1.5f32;
+    let mut pixmap = Pixmap::new((380.0 * scale) as u32, (pop_h as f32 * scale) as u32).unwrap();
+    let hits = render_tray_menu(&mut pixmap, 380.0, pop_h as f32, scale, &s0, &h, &thumbs);
+    assert!(hits.iter().any(|t| t.event == TrayMenuEvent::ClickRow(0)));
+    assert!(hits
+        .iter()
+        .any(|t| t.event == TrayMenuEvent::ActionScreenshot));
+}
+
+#[test]
+fn sni_icon_pixmaps_differ_between_active_and_paused_and_dbusmenu_maps_actions() {
+    let active = build_sni_icon_pixmaps(true);
+    let paused = build_sni_icon_pixmaps(false);
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].0, 22);
+    assert_eq!(active[0].2.len(), 22 * 22 * 4);
+    assert_eq!(active[1].0, 32);
+    assert_eq!(active[1].2.len(), 32 * 32 * 4);
+    assert_ne!(active[0].2, paused[0].2);
+
+    let active_entries = build_tray_menu_entries(true);
+    let paused_entries = build_tray_menu_entries(false);
+    assert_eq!(active_entries[2].label, "暂停记录");
+    assert_eq!(paused_entries[2].label, "恢复记录");
+    assert_eq!(
+        tray_action_for_menu_id(1),
+        Some(TrayAction::ToggleMainWindow)
+    );
+    assert_eq!(tray_action_for_menu_id(2), Some(TrayAction::Screenshot));
+    assert_eq!(tray_action_for_menu_id(3), Some(TrayAction::ToggleStoring));
+    assert_eq!(
+        tray_action_for_menu_id(4),
+        Some(TrayAction::OpenPreferences)
+    );
+    assert_eq!(tray_action_for_menu_id(5), Some(TrayAction::Exit));
+}
+
+#[test]
+#[ignore = "registers live SNI item on session D-Bus with m0-panel StatusNotifierWatcher"]
+fn live_sni_tray_registers_updates_and_shuts_down_cleanly() {
+    let (tx, _rx) = mpsc::channel();
+    let handle = spawn_sni_tray(true, tx).expect("spawn sni tray");
+    assert!(sni_bus_name(&handle).starts_with("org.kde.StatusNotifierItem-"));
+    update_sni_storing_state(&handle, false);
+    update_sni_storing_state(&handle, true);
+    shutdown_sni_tray(handle);
+}

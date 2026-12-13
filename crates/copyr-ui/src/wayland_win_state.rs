@@ -19,6 +19,10 @@ use wayland_protocols::xdg::shell::client::{
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::{self, XdgWmBase},
 };
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::ZwlrLayerShellV1,
+    zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
+};
 use xkbcommon::xkb;
 
 /// High-level window events emitted by the pure Wayland `xdg_wm_base` shell.
@@ -55,6 +59,7 @@ pub(crate) struct WinState {
     pub shm: Option<wl_shm::WlShm>,
     pub seat: Option<wl_seat::WlSeat>,
     pub wm_base: Option<XdgWmBase>,
+    pub layer_shell: Option<ZwlrLayerShellV1>,
     pub viewporter: Option<WpViewporter>,
     pub frac_scale_mgr: Option<WpFractionalScaleManagerV1>,
     pub decoration_mgr: Option<ZxdgDecorationManagerV1>,
@@ -82,6 +87,7 @@ pub(crate) fn init_win_state(width: u32, height: u32) -> WinState {
         shm: None,
         seat: None,
         wm_base: None,
+        layer_shell: None,
         viewporter: None,
         frac_scale_mgr: None,
         decoration_mgr: None,
@@ -151,6 +157,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WinState {
                 "xdg_wm_base" if state.wm_base.is_none() => {
                     state.wm_base =
                         Some(registry.bind::<XdgWmBase, _, _>(name, version.min(6), qh, ()));
+                }
+                "zwlr_layer_shell_v1" if state.layer_shell.is_none() => {
+                    state.layer_shell =
+                        Some(registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(4), qh, ()));
                 }
                 "wp_viewporter" if state.viewporter.is_none() => {
                     state.viewporter = Some(registry.bind::<WpViewporter, _, _>(name, 1, qh, ()));
@@ -272,6 +282,39 @@ impl Dispatch<WpFractionalScaleV1, ()> for WinState {
                 state.scale = next_scale;
                 state.needs_redraw = true;
             }
+        }
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for WinState {
+    fn event(
+        state: &mut Self,
+        layer_surface: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                layer_surface.ack_configure(serial);
+                if width > 0 {
+                    state.logical_width = width;
+                }
+                if height > 0 {
+                    state.logical_height = height;
+                }
+                state.configured = true;
+                state.needs_redraw = true;
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                state.pending_events.push(WindowInputEvent::CloseRequested);
+            }
+            _ => {}
         }
     }
 }

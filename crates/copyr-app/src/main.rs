@@ -1,46 +1,122 @@
 //! copyR entry point: pure Rust, pure Wayland minimalist CopyQ replacement.
 
+pub mod daemon;
+pub mod daemon_state;
+pub mod popup_host;
 pub mod screenshot_flow;
+pub mod ui_host;
+
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::Result;
 use copyr_clipboard::{default_pipeline_config, init_pipeline};
 use copyr_config::{default_config_path, load_config_or_default};
 use copyr_core::HistoryPolicy;
+use copyr_ipc::{
+    cli_help_text, default_ipc_paths, parse_cli_args, send_ipc_request, CliAction, IpcError,
+    IpcRequest, IpcResponse, DEFAULT_IPC_TIMEOUT,
+};
 use copyr_store::{default_data_dir, load_history, store_paths};
 
+use crate::daemon::run_daemon;
 use crate::screenshot_flow::run_screenshot_workflow;
-
-fn workspace_crates() -> [&'static str; 8] {
-    [
-        copyr_core::CRATE_NAME,
-        copyr_config::CRATE_NAME,
-        copyr_store::CRATE_NAME,
-        copyr_clipboard::CRATE_NAME,
-        copyr_screenshot::CRATE_NAME,
-        copyr_hotkeys::CRATE_NAME,
-        copyr_ipc::CRATE_NAME,
-        copyr_ui::CRATE_NAME,
-    ]
-}
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("copyr {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    match parse_cli_args(&args)? {
+        CliAction::PrintVersion => {
+            println!("copyr {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        CliAction::PrintHelp => {
+            println!("{}", cli_help_text());
+            Ok(())
+        }
+        CliAction::RunDaemon => run_daemon(),
+        CliAction::SendRequest { request, autostart } => dispatch_cli_request(request, autostart),
     }
+}
 
-    if args.first().map(String::as_str) == Some("screenshot") {
-        let full_screen = args.iter().any(|a| a == "--full");
-        return run_standalone_screenshot(full_screen);
+fn dispatch_cli_request(request: IpcRequest, autostart: bool) -> Result<()> {
+    let ipc_paths = default_ipc_paths()?;
+    match send_ipc_request(&ipc_paths.socket_path, &request, DEFAULT_IPC_TIMEOUT) {
+        Ok(resp) => print_ipc_response(resp),
+        Err(IpcError::NotRunning(_)) if autostart => {
+            spawn_detached_daemon()?;
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(50));
+                if let Ok(resp) =
+                    send_ipc_request(&ipc_paths.socket_path, &request, DEFAULT_IPC_TIMEOUT)
+                {
+                    return print_ipc_response(resp);
+                }
+            }
+            anyhow::bail!("copyR daemon did not become ready after --autostart");
+        }
+        Err(IpcError::NotRunning(_)) if matches!(request, IpcRequest::Screenshot { .. }) => {
+            if let IpcRequest::Screenshot { full_screen } = request {
+                run_standalone_screenshot(full_screen)
+            } else {
+                Ok(())
+            }
+        }
+        Err(err) => Err(err.into()),
     }
+}
 
-    println!(
-        "copyr {} (pure Wayland workspace: {})",
-        env!("CARGO_PKG_VERSION"),
-        workspace_crates().join(", ")
-    );
+fn spawn_detached_daemon() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    Command::new(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
     Ok(())
+}
+
+fn print_ipc_response(resp: IpcResponse) -> Result<()> {
+    match resp {
+        IpcResponse::Ok { message } => {
+            if let Some(msg) = message {
+                println!("{msg}");
+            }
+            Ok(())
+        }
+        IpcResponse::HistoryList {
+            items,
+            storing_enabled,
+        } => {
+            println!(
+                "# copyR history ({} items, monitoring={})",
+                items.len(),
+                if storing_enabled { "on" } else { "paused" }
+            );
+            for item in items {
+                let pin = if item.pinned { "*" } else { " " };
+                println!(
+                    "{:>3}{pin} [{}|{}] {}",
+                    item.index, item.kind, item.source, item.preview
+                );
+            }
+            Ok(())
+        }
+        IpcResponse::ItemText { text } => {
+            print!("{text}");
+            Ok(())
+        }
+        IpcResponse::ItemImage {
+            width,
+            height,
+            byte_len,
+            content_hash,
+        } => {
+            println!("image/png {width}x{height} {byte_len} bytes sha256={content_hash}");
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => anyhow::bail!("{code}: {message}"),
+    }
 }
 
 fn run_standalone_screenshot(full_screen: bool) -> Result<()> {
@@ -66,28 +142,33 @@ fn run_standalone_screenshot(full_screen: bool) -> Result<()> {
         None,
         &cfg.screenshot,
     )? {
-        Some(res) => {
-            println!(
-                "captured {}x{} PNG ({} bytes, item_id={:?})",
-                res.width, res.height, res.byte_len, res.item_id
-            );
-        }
-        None => {
-            println!("screenshot cancelled");
-        }
+        Some(res) => println!(
+            "captured {}x{} PNG ({} bytes, item_id={:?})",
+            res.width, res.height, res.byte_len, res.item_id
+        ),
+        None => println!("screenshot cancelled"),
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::workspace_crates;
+    use copyr_core::{default_history_policy, empty_history, push_item, text_draft, ItemSource};
+
+    use crate::daemon_state::summarize_history;
 
     #[test]
-    fn workspace_crate_graph_is_wired() {
-        let crates = workspace_crates();
-        assert_eq!(crates.len(), 8);
-        assert_eq!(crates[0], "copyr-core");
-        assert_eq!(crates[7], "copyr-ui");
+    fn summarize_history_formats_items_cleanly() {
+        let h = push_item(
+            &empty_history(),
+            text_draft("hello\nworld", ItemSource::Clipboard),
+            &default_history_policy(),
+            100,
+        )
+        .state;
+        let rows = summarize_history(&h, 10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].preview, "hello");
+        assert_eq!(rows[0].kind, "text");
     }
 }
