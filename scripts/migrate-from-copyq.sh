@@ -114,7 +114,7 @@ for line in lines:
     if in_autostart and re.match(r'^copyq\s*=', stripped):
         out.append("# [migrated-to-copyr] " + line)
         out.append("copyr = copyr\n")
-    elif re.match(r'^(binding|command)_(copyq|screenshot_clip)\b', stripped):
+    elif re.match(r'^(binding|command)_(copyq|screenshot_clip)', stripped):
         out.append("# [migrated-to-copyr] " + line)
     else:
         out.append(line)
