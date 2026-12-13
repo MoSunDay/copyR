@@ -20,8 +20,8 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
 };
 
-use crate::mime::{advertised_mimes_for_payload, payload_bytes_for_mime, ClipboardPayload};
-use crate::pipe::spawn_write_fd;
+use crate::mime::{advertised_mimes_for_payload, encode_payload_for_mime, ClipboardPayload};
+use crate::pipe::write_all_nonblocking_fd;
 
 /// Unified wrapper over `ext` and `wlr` data-control offers.
 pub enum AnyOffer {
@@ -143,8 +143,14 @@ pub(crate) fn handle_source_send(
     fd: OwnedFd,
 ) {
     if let Some(payload) = state.published_sources.get(source_id) {
-        let slice = payload_bytes_for_mime(payload, mime_type);
-        spawn_write_fd(fd, Arc::new(slice.to_vec()));
+        let payload = Arc::clone(payload);
+        let mime = mime_type.to_string();
+        let _ = std::thread::Builder::new()
+            .name(String::from("copyr-clip-send"))
+            .spawn(move || {
+                let bytes = encode_payload_for_mime(&payload, &mime);
+                let _ = write_all_nonblocking_fd(fd, &bytes, std::time::Duration::from_secs(15));
+            });
     }
 }
 

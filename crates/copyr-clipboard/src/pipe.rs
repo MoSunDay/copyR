@@ -1,6 +1,6 @@
 //! Non-blocking POSIX pipe helpers for Wayland clipboard offer reading and async serving.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::thread;
@@ -133,14 +133,84 @@ pub fn read_fd_with_timeout(
     Ok(out)
 }
 
-/// Spawn a detached writer thread to stream `bytes` to a peer's Wayland pipe fd without blocking
-/// the Wayland dispatch loop. Silently exits on `BrokenPipe` if the peer closes early.
+/// Write all `bytes` to `write_fd` reliably even when the peer sets `O_NONBLOCK`
+/// (as wlroots' XWayland `INCR` clipboard bridge does for >64 KiB PNG transfers).
+pub fn write_all_nonblocking_fd(
+    write_fd: OwnedFd,
+    bytes: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    let raw_fd = write_fd.as_raw_fd();
+    let deadline = Instant::now() + timeout;
+    let mut offset = 0usize;
+
+    while offset < bytes.len() {
+        // SAFETY: `raw_fd` is owned by `write_fd` and slice bounds are valid.
+        let n = unsafe {
+            libc::write(
+                raw_fd,
+                bytes.as_ptr().add(offset).cast(),
+                bytes.len() - offset,
+            )
+        };
+        if n > 0 {
+            offset += n as usize;
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "clipboard send timed out waiting for peer to drain pipe",
+                    ));
+                }
+                let wait_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd: raw_fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` is a valid stack `pollfd` referencing `raw_fd`.
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if rc < 0 {
+                    let perr = io::Error::last_os_error();
+                    if perr.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(perr);
+                }
+                if rc == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "clipboard send poll timed out",
+                    ));
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "clipboard peer closed read end",
+                    ));
+                }
+            }
+            _ => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Spawn a detached writer thread to stream `bytes` to a peer's Wayland/XWayland pipe fd
+/// without blocking the Wayland dispatch loop, handling `O_NONBLOCK` / `EAGAIN` properly.
 pub fn spawn_write_fd(write_fd: OwnedFd, bytes: Arc<Vec<u8>>) {
     let _ = thread::Builder::new()
         .name(String::from("copyr-clip-send"))
         .spawn(move || {
-            let mut file = std::fs::File::from(write_fd);
-            let _ = file.write_all(&bytes);
-            let _ = file.flush();
+            let _ = write_all_nonblocking_fd(write_fd, &bytes, Duration::from_secs(15));
         });
 }

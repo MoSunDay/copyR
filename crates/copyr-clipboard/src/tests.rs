@@ -232,3 +232,65 @@ fn live_wayland_monitor_and_serve_text_and_png() {
     }
     shutdown_clipboard(handle);
 }
+
+#[test]
+fn nonblocking_pipe_streams_large_payload_across_slow_xwayland_incr_reader() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let (read_fd, write_fd) = crate::pipe::create_cloexec_pipe().expect("pipe");
+    // Mirror wlroots xwayland/selection/outgoing.c:294 setting O_NONBLOCK on write_fd.
+    let flags = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe {
+            libc::fcntl(
+                write_fd.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            )
+        },
+        0
+    );
+
+    // 512 KiB (> 8x Linux pipe buffer) forces repeated EAGAIN/WouldBlock backpressure.
+    let expected: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+    crate::pipe::spawn_write_fd(write_fd, std::sync::Arc::new(expected.clone()));
+
+    let mut reader = std::fs::File::from(read_fd);
+    let mut received = Vec::with_capacity(expected.len());
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).expect("read chunk");
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&chunk[..n]);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(received, expected);
+}
+
+#[test]
+fn xwayland_advertised_mimes_and_on_demand_bmp_jpeg_encoding_work() {
+    let text_payload = make_text_payload(String::from("微信剪贴板测试"));
+    let text_mimes = advertised_mimes_for_payload(&text_payload);
+    assert!(text_mimes.contains(&"text/plain;charset=utf-8"));
+    assert!(text_mimes.contains(&"UTF8_STRING"));
+    assert!(text_mimes.contains(&"STRING"));
+    assert!(text_mimes.contains(&"TEXT"));
+
+    let png = sample_png(32, 24);
+    let img_payload = make_image_payload(png.clone(), 32, 24);
+    let img_mimes = advertised_mimes_for_payload(&img_payload);
+    assert!(img_mimes.contains(&"image/png"));
+    assert!(img_mimes.contains(&"image/bmp"));
+    assert!(img_mimes.contains(&"image/jpeg"));
+
+    assert_eq!(encode_payload_for_mime(&img_payload, "image/png"), png);
+    let bmp = encode_payload_for_mime(&img_payload, "image/bmp");
+    assert!(bmp.starts_with(b"BM"));
+    let jpg = encode_payload_for_mime(&img_payload, "image/jpeg");
+    assert!(jpg.starts_with(&[0xFF, 0xD8]));
+}

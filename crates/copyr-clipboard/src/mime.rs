@@ -147,7 +147,14 @@ pub fn select_candidate_mimes(offered_mimes: &[String]) -> Vec<MimeChoice> {
         "image/bmp",
         "image/x-bmp",
     ];
-    const TEXT_PRIORITY: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+    const TEXT_PRIORITY: &[&str] = &[
+        "text/plain;charset=utf-8",
+        "text/plain; charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "TEXT",
+        "STRING",
+    ];
 
     let mut out = Vec::new();
     for candidate in IMAGE_PRIORITY {
@@ -231,16 +238,22 @@ pub fn normalize_image_to_png(
     Ok(make_image_payload(png_bytes, width, height))
 }
 
-/// Return the standard MIME list advertised when copyR publishes a payload to Wayland.
+/// Return the standard MIME list advertised when copyR publishes a payload to Wayland
+/// (including XWayland/Qt compatibility targets `UTF8_STRING`/`STRING`/`TEXT`/`image/bmp`/`image/jpeg`).
 pub fn advertised_mimes_for_payload(payload: &ClipboardPayload) -> Vec<&'static str> {
     match payload {
         ClipboardPayload::Text { .. } => vec![
             "text/plain;charset=utf-8",
+            "text/plain; charset=utf-8",
             "UTF8_STRING",
+            "TEXT",
+            "STRING",
             "text/plain",
             INTERNAL_MARKER_MIME,
         ],
-        ClipboardPayload::ImagePng { .. } => vec!["image/png", INTERNAL_MARKER_MIME],
+        ClipboardPayload::ImagePng { .. } => {
+            vec!["image/png", "image/bmp", "image/jpeg", INTERNAL_MARKER_MIME]
+        }
     }
 }
 
@@ -252,6 +265,41 @@ pub fn payload_bytes_for_mime<'a>(payload: &'a ClipboardPayload, mime: &str) -> 
     match payload {
         ClipboardPayload::Text { text, .. } => text.as_bytes(),
         ClipboardPayload::ImagePng { png_bytes, .. } => png_bytes.as_slice(),
+    }
+}
+
+/// Encode `payload` into the exact requested MIME format (zero re-encode for `image/png` and text;
+/// lazy on-demand BMP/JPEG conversion for XWayland/Qt/Wine peers requesting non-PNG image targets).
+pub fn encode_payload_for_mime(payload: &ClipboardPayload, mime: &str) -> Vec<u8> {
+    if mime == INTERNAL_MARKER_MIME {
+        return b"copyr".to_vec();
+    }
+    match payload {
+        ClipboardPayload::Text { text, .. } => text.as_bytes().to_vec(),
+        ClipboardPayload::ImagePng { png_bytes, .. } => {
+            let target_fmt = match mime {
+                "image/bmp" | "image/x-bmp" => Some(ImageFormat::Bmp),
+                "image/jpeg" | "image/jpg" | "image/pjpeg" => Some(ImageFormat::Jpeg),
+                _ => None,
+            };
+            let Some(fmt) = target_fmt else {
+                return png_bytes.clone();
+            };
+            let Ok(img) = image::load_from_memory_with_format(png_bytes, ImageFormat::Png) else {
+                return png_bytes.clone();
+            };
+            let mut buf = Cursor::new(Vec::new());
+            let write_res = if fmt == ImageFormat::Jpeg {
+                image::DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut buf, fmt)
+            } else {
+                img.write_to(&mut buf, fmt)
+            };
+            if write_res.is_ok() {
+                buf.into_inner()
+            } else {
+                png_bytes.clone()
+            }
+        }
     }
 }
 

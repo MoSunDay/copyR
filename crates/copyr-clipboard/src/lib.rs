@@ -20,12 +20,12 @@ mod tests;
 pub const CRATE_NAME: &str = "copyr-clipboard";
 
 pub use mime::{
-    advertised_mimes_for_payload, default_monitor_options, has_password_hint_mime,
-    has_unconditional_secret_mime, is_internal_offer, is_secret_hint_bytes, make_image_payload,
-    make_text_payload, normalize_image_to_png, payload_bytes_for_mime, select_candidate_mimes,
-    select_preferred_mime, ClipboardError, ClipboardEvent, ClipboardPayload, DataControlProtocol,
-    MimeChoice, MonitorOptions, DEFAULT_MAX_PAYLOAD_BYTES, INTERNAL_MARKER_MIME,
-    KEEPASS_SECRET_MIME, PASSWORD_HINT_MIME,
+    advertised_mimes_for_payload, default_monitor_options, encode_payload_for_mime,
+    has_password_hint_mime, has_unconditional_secret_mime, is_internal_offer, is_secret_hint_bytes,
+    make_image_payload, make_text_payload, normalize_image_to_png, payload_bytes_for_mime,
+    select_candidate_mimes, select_preferred_mime, ClipboardError, ClipboardEvent,
+    ClipboardPayload, DataControlProtocol, MimeChoice, MonitorOptions, DEFAULT_MAX_PAYLOAD_BYTES,
+    INTERNAL_MARKER_MIME, KEEPASS_SECRET_MIME, PASSWORD_HINT_MIME,
 };
 pub use paste_policy::{
     choose_paste_shortcut, default_paste_plan, key_sequence_for_shortcut, minimal_paste_xkb_keymap,

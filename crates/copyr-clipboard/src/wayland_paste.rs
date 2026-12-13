@@ -119,12 +119,25 @@ pub fn send_virtual_paste(
 
     let (mod_mask, keycodes) = key_sequence_for_shortcut(shortcut);
     let t0 = Instant::now();
-    let hold_ms = key_press_time_ms.clamp(5, 250);
+    let hold_ms = key_press_time_ms.clamp(10, 250);
 
-    // Press modifiers and key in order.
+    // Flush keymap + modifier state first so XWayland updates XKB state before `V` arrives.
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| ClipboardError::WaylandDispatch(e.to_string()))?;
     vk.modifiers(mod_mask, 0, 0, 0);
-    for &code in &keycodes {
-        vk.key(elapsed_ms(t0), code, 1);
+    if let Some((&primary_key, mod_keys)) = keycodes.split_last() {
+        for &code in mod_keys {
+            vk.key(elapsed_ms(t0), code, 1);
+        }
+        conn.flush()
+            .map_err(|e| ClipboardError::WaylandDispatch(e.to_string()))?;
+        thread::sleep(Duration::from_millis(12));
+        vk.key(elapsed_ms(t0), primary_key, 1);
+    } else {
+        for &code in &keycodes {
+            vk.key(elapsed_ms(t0), code, 1);
+        }
     }
     conn.flush()
         .map_err(|e| ClipboardError::WaylandDispatch(e.to_string()))?;
@@ -139,6 +152,7 @@ pub fn send_virtual_paste(
     queue
         .roundtrip(&mut state)
         .map_err(|e| ClipboardError::WaylandDispatch(e.to_string()))?;
+    thread::sleep(Duration::from_millis(15));
 
     vk.destroy();
     let _ = conn.flush();
