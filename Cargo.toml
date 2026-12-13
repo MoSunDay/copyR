@@ -38,6 +38,7 @@ copyr-ui = { path = "crates/copyr-ui" }
 anyhow = "1.0"
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
+toml = "0.9"
 sha2 = "0.10"
 rusqlite = { version = "0.37", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
