@@ -17,6 +17,7 @@ pub mod prefs_state;
 pub mod prefs_tabs;
 pub mod sni_icon;
 pub mod sni_tray;
+pub mod sni_watcher;
 pub mod text;
 pub mod tray_menu_model;
 pub mod tray_menu_render;
@@ -69,6 +70,9 @@ pub use sni_icon::{
 pub use sni_tray::{
     shutdown_sni_tray, sni_bus_name, spawn_sni_tray, update_sni_storing_state, SniTrayError,
     SniTrayHandle,
+};
+pub use sni_watcher::{
+    should_reregister_for_owner_change, watcher_retry_delays_ms, WATCHER_BUS_NAME,
 };
 pub use text::{draw_text_line, measure_text, system_font_chain};
 pub use tray_menu_model::{

@@ -36,6 +36,7 @@ pub fn run_daemon() -> Result<()> {
 
     let state = init_daemon_state(cfg_path, store_paths, clip_handle)?;
     let initial_storing = state.pipeline.storing_enabled;
+    let initial_tray_enabled = state.config.tray.enabled;
     let shared = Arc::new(Mutex::new(state));
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
 
@@ -81,9 +82,16 @@ pub fn run_daemon() -> Result<()> {
 
     // Start SNI + DBusMenu system tray service (m0-panel / XFCE / KDE).
     let (tray_tx, tray_rx) = mpsc::channel::<TrayAction>();
-    if let Ok(sni_handle) = spawn_sni_tray(initial_storing, tray_tx) {
-        if let Ok(mut st) = shared.lock() {
-            st.sni_handle = Some(sni_handle);
+    if initial_tray_enabled {
+        match spawn_sni_tray(initial_storing, tray_tx) {
+            Ok(sni_handle) => {
+                if let Ok(mut st) = shared.lock() {
+                    st.sni_handle = Some(sni_handle);
+                }
+            }
+            Err(err) => {
+                eprintln!("copyr: SNI tray init failed: {err}");
+            }
         }
     }
     let shared_tray = Arc::clone(&shared);

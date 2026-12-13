@@ -140,6 +140,21 @@ fn sni_icon_pixmaps_differ_between_active_and_paused_and_dbusmenu_maps_actions()
 }
 
 #[test]
+fn sni_watcher_owner_change_predicate_triggers_only_for_live_watcher_owner() {
+    assert!(should_reregister_for_owner_change(
+        WATCHER_BUS_NAME,
+        ":1.178"
+    ));
+    assert!(!should_reregister_for_owner_change(WATCHER_BUS_NAME, ""));
+    assert!(!should_reregister_for_owner_change(WATCHER_BUS_NAME, "   "));
+    assert!(!should_reregister_for_owner_change(
+        "org.freedesktop.Notifications",
+        ":1.178"
+    ));
+    assert!(!watcher_retry_delays_ms().is_empty());
+}
+
+#[test]
 #[ignore = "registers live SNI item on session D-Bus with m0-panel StatusNotifierWatcher"]
 fn live_sni_tray_registers_updates_and_shuts_down_cleanly() {
     let (tx, _rx) = mpsc::channel();
@@ -147,5 +162,58 @@ fn live_sni_tray_registers_updates_and_shuts_down_cleanly() {
     assert!(sni_bus_name(&handle).starts_with("org.kde.StatusNotifierItem-"));
     update_sni_storing_state(&handle, false);
     update_sni_storing_state(&handle, true);
+    shutdown_sni_tray(handle);
+}
+
+#[test]
+#[ignore = "run inside private dbus-run-session to verify watcher cold-start & restart re-registration"]
+fn sni_tray_auto_reregisters_across_watcher_restart() {
+    use std::time::Duration;
+    use zbus::blocking::Connection;
+
+    struct MockWatcher {
+        tx: mpsc::Sender<String>,
+    }
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl MockWatcher {
+        fn register_status_notifier_item(&self, service: &str) {
+            let _ = self.tx.send(service.to_string());
+        }
+    }
+
+    // 1. Start copyR SNI tray BEFORE any StatusNotifierWatcher exists (cold boot race).
+    let (tray_tx, _tray_rx) = mpsc::channel();
+    let handle = spawn_sni_tray(true, tray_tx).expect("spawn sni tray before watcher");
+    let expected = sni_bus_name(&handle).to_string();
+
+    // 2. First watcher appears -> copyR must detect NameOwnerChanged and register automatically.
+    let (reg_tx1, reg_rx1) = mpsc::channel();
+    let w1 = Connection::session().expect("watcher1 bus");
+    w1.object_server()
+        .at("/StatusNotifierWatcher", MockWatcher { tx: reg_tx1 })
+        .expect("export watcher1");
+    w1.request_name(WATCHER_BUS_NAME).expect("claim watcher1");
+    let got1 = reg_rx1
+        .recv_timeout(Duration::from_secs(3))
+        .expect("initial watcher registration");
+    assert_eq!(got1, expected);
+
+    // 3. Simulate m0-panel restart: close watcher1, start watcher2 -> must re-register!
+    let _ = zbus::block_on(w1.inner().clone().close());
+    drop(w1);
+
+    let (reg_tx2, reg_rx2) = mpsc::channel();
+    let w2 = Connection::session().expect("watcher2 bus");
+    w2.object_server()
+        .at("/StatusNotifierWatcher", MockWatcher { tx: reg_tx2 })
+        .expect("export watcher2");
+    w2.request_name(WATCHER_BUS_NAME).expect("claim watcher2");
+    let got2 = reg_rx2
+        .recv_timeout(Duration::from_secs(3))
+        .expect("re-registration after watcher restart");
+    assert_eq!(got2, expected);
+
+    let _ = zbus::block_on(w2.inner().clone().close());
     shutdown_sni_tray(handle);
 }

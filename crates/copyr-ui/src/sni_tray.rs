@@ -6,13 +6,14 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
 use thiserror::Error;
-use zbus::blocking::{Connection, Proxy};
+use zbus::blocking::Connection;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Structure, Value};
 
 use crate::sni_icon::{
     build_sni_icon_pixmaps, build_tray_menu_entries, tray_action_for_menu_id, TrayAction,
 };
+use crate::sni_watcher::start_watcher_re_registrator;
 
 type SniPixmap = (i32, i32, Vec<u8>);
 type SniToolTip = (String, Vec<SniPixmap>, String, String);
@@ -83,6 +84,11 @@ impl SniInterface {
 
     #[zbus(property)]
     fn icon_name(&self) -> &'static str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn icon_theme_path(&self) -> &'static str {
         ""
     }
 
@@ -350,7 +356,8 @@ fn run_sni_thread(
         let _ = ready_tx.send(Err(SniTrayError::Dbus(err)));
         return;
     }
-    let _ = register_with_watcher(&conn, bus_name);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let watcher_join = start_watcher_re_registrator(&conn, bus_name, Arc::clone(&stop_flag));
     let _ = ready_tx.send(Ok(()));
 
     while let Ok(cmd) = ctrl_rx.recv() {
@@ -363,16 +370,12 @@ fn run_sni_thread(
             SniControl::Shutdown => break,
         }
     }
-}
 
-fn register_with_watcher(conn: &Connection, bus_name: &str) -> Result<(), zbus::Error> {
-    let proxy = Proxy::new(
-        conn,
-        "org.kde.StatusNotifierWatcher",
-        "/StatusNotifierWatcher",
-        "org.kde.StatusNotifierWatcher",
-    )?;
-    proxy.call_noreply("RegisterStatusNotifierItem", &(bus_name,))
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = zbus::block_on(conn.inner().clone().close());
+    if let Some(join) = watcher_join {
+        let _ = join.join();
+    }
 }
 
 fn emit_tray_refresh_signals(conn: &Connection, rev: u32) {
