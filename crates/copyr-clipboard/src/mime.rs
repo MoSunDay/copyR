@@ -1,0 +1,253 @@
+//! Pure MIME negotiation, password-manager filtering, and PNG image normalization.
+
+use std::io::Cursor;
+
+use copyr_core::{hash_image_png, hash_text};
+use image::{GenericImageView, ImageFormat};
+use thiserror::Error;
+
+/// Internal MIME marker attached to selections published by copyR to prevent self-capture loops.
+pub const INTERNAL_MARKER_MIME: &str = "application/x-copyr-internal";
+
+/// KDE/Wayland convention signaling sensitive password manager payloads.
+pub const PASSWORD_HINT_MIME: &str = "x-kde-passwordManagerHint";
+
+/// KeePassXC secret marker MIME.
+pub const KEEPASS_SECRET_MIME: &str = "application/x-keepassxc-secret";
+
+/// Default upper limit for single clipboard payloads (25 MiB).
+pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 25 * 1024 * 1024;
+
+/// Standardized clipboard payload transferred into or out of Wayland.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Text {
+        text: String,
+        content_hash: String,
+    },
+    ImagePng {
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        content_hash: String,
+    },
+}
+
+/// High-level events emitted by the Wayland clipboard monitor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardEvent {
+    Captured(ClipboardPayload),
+    SkippedSensitive,
+    Cleared,
+    Error(String),
+}
+
+/// Selected MIME target from an incoming Wayland data offer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MimeChoice {
+    Image { mime: String },
+    Text { mime: String },
+}
+
+/// Active Wayland data-control protocol selected at runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataControlProtocol {
+    ExtV1,
+    WlrV1,
+}
+
+/// Runtime options for the Wayland clipboard monitor/owner engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorOptions {
+    pub max_payload_bytes: usize,
+    pub read_timeout_ms: u64,
+    pub take_ownership_on_clear: bool,
+}
+
+/// Default monitor options (25 MiB cap, 2s read timeout, survive source exit).
+pub fn default_monitor_options() -> MonitorOptions {
+    MonitorOptions {
+        max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+        read_timeout_ms: 2_000,
+        take_ownership_on_clear: true,
+    }
+}
+
+/// Unified error type for `copyr-clipboard`.
+#[derive(Debug, Error)]
+pub enum ClipboardError {
+    #[error("failed to connect to Wayland display: {0}")]
+    WaylandConnect(String),
+    #[error("Wayland compositor missing required globals: {0}")]
+    MissingProtocol(String),
+    #[error("Wayland dispatch error: {0}")]
+    WaylandDispatch(String),
+    #[error("pipe I/O error: {0}")]
+    PipeIo(#[from] std::io::Error),
+    #[error("clipboard read timed out after {0}ms")]
+    ReadTimeout(u64),
+    #[error("clipboard payload exceeded max size ({0} bytes)")]
+    PayloadTooLarge(usize),
+    #[error("failed to decode or normalize clipboard image ({mime}): {message}")]
+    ImageDecode { mime: String, message: String },
+    #[error("clipboard worker channel disconnected")]
+    Disconnected,
+}
+
+/// Construct a [`ClipboardPayload::Text`] with domain-separated content hash.
+pub fn make_text_payload(text: String) -> ClipboardPayload {
+    let content_hash = hash_text(&text);
+    ClipboardPayload::Text { text, content_hash }
+}
+
+/// Construct a [`ClipboardPayload::ImagePng`] from validated PNG bytes and dimensions.
+pub fn make_image_payload(png_bytes: Vec<u8>, width: u32, height: u32) -> ClipboardPayload {
+    let content_hash = hash_image_png(&png_bytes);
+    ClipboardPayload::ImagePng {
+        png_bytes,
+        width,
+        height,
+        content_hash,
+    }
+}
+
+/// Return true if an offer was published by copyR itself.
+pub fn is_internal_offer(offered_mimes: &[String]) -> bool {
+    offered_mimes.iter().any(|m| m == INTERNAL_MARKER_MIME)
+}
+
+/// Return true if an offer unconditionally indicates a secret password manager payload.
+pub fn has_unconditional_secret_mime(offered_mimes: &[String]) -> bool {
+    offered_mimes.iter().any(|m| m == KEEPASS_SECRET_MIME)
+}
+
+/// Return true if an offer provides `x-kde-passwordManagerHint`.
+pub fn has_password_hint_mime(offered_mimes: &[String]) -> bool {
+    offered_mimes.iter().any(|m| m == PASSWORD_HINT_MIME)
+}
+
+/// Interpret the bytes of `x-kde-passwordManagerHint` (`"secret"` => skip).
+pub fn is_secret_hint_bytes(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .map(|s| s.trim().eq_ignore_ascii_case("secret"))
+        .unwrap_or(false)
+}
+
+/// Choose the highest-priority MIME from an offer.
+/// Images take precedence over HTML/URI/text so browser & WeChat image copies are never lost.
+pub fn select_preferred_mime(offered_mimes: &[String]) -> Option<MimeChoice> {
+    const IMAGE_PRIORITY: &[&str] = &[
+        "image/png",
+        "image/webp",
+        "image/jpeg",
+        "image/jpg",
+        "image/bmp",
+        "image/x-bmp",
+    ];
+    for candidate in IMAGE_PRIORITY {
+        if offered_mimes.iter().any(|m| m == candidate) {
+            return Some(MimeChoice::Image {
+                mime: (*candidate).to_string(),
+            });
+        }
+    }
+
+    const TEXT_PRIORITY: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+    for candidate in TEXT_PRIORITY {
+        if offered_mimes.iter().any(|m| m == candidate) {
+            return Some(MimeChoice::Text {
+                mime: (*candidate).to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// Decode raw bytes of an offered image MIME and normalize them to lossless `image/png`.
+pub fn normalize_image_to_png(
+    mime: &str,
+    raw_bytes: &[u8],
+    max_bytes: usize,
+) -> Result<ClipboardPayload, ClipboardError> {
+    if raw_bytes.is_empty() {
+        return Err(ClipboardError::ImageDecode {
+            mime: mime.to_string(),
+            message: String::from("empty image buffer"),
+        });
+    }
+    if raw_bytes.len() > max_bytes {
+        return Err(ClipboardError::PayloadTooLarge(max_bytes));
+    }
+
+    let format = format_from_mime(mime).ok_or_else(|| ClipboardError::ImageDecode {
+        mime: mime.to_string(),
+        message: String::from("unsupported image MIME"),
+    })?;
+
+    let decoded = image::load_from_memory_with_format(raw_bytes, format).map_err(|err| {
+        ClipboardError::ImageDecode {
+            mime: mime.to_string(),
+            message: err.to_string(),
+        }
+    })?;
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 {
+        return Err(ClipboardError::ImageDecode {
+            mime: mime.to_string(),
+            message: String::from("zero image dimensions"),
+        });
+    }
+
+    let png_bytes = if format == ImageFormat::Png {
+        raw_bytes.to_vec()
+    } else {
+        let mut buf = Cursor::new(Vec::new());
+        decoded
+            .write_to(&mut buf, ImageFormat::Png)
+            .map_err(|err| ClipboardError::ImageDecode {
+                mime: mime.to_string(),
+                message: err.to_string(),
+            })?;
+        let out = buf.into_inner();
+        if out.len() > max_bytes {
+            return Err(ClipboardError::PayloadTooLarge(max_bytes));
+        }
+        out
+    };
+
+    Ok(make_image_payload(png_bytes, width, height))
+}
+
+/// Return the standard MIME list advertised when copyR publishes a payload to Wayland.
+pub fn advertised_mimes_for_payload(payload: &ClipboardPayload) -> Vec<&'static str> {
+    match payload {
+        ClipboardPayload::Text { .. } => vec![
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "text/plain",
+            INTERNAL_MARKER_MIME,
+        ],
+        ClipboardPayload::ImagePng { .. } => vec!["image/png", INTERNAL_MARKER_MIME],
+    }
+}
+
+/// Return the raw byte slice to serve for a requested MIME type on a published payload.
+pub fn payload_bytes_for_mime<'a>(payload: &'a ClipboardPayload, mime: &str) -> &'a [u8] {
+    if mime == INTERNAL_MARKER_MIME {
+        return b"copyr";
+    }
+    match payload {
+        ClipboardPayload::Text { text, .. } => text.as_bytes(),
+        ClipboardPayload::ImagePng { png_bytes, .. } => png_bytes.as_slice(),
+    }
+}
+
+fn format_from_mime(mime: &str) -> Option<ImageFormat> {
+    match mime {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::WebP),
+        "image/bmp" | "image/x-bmp" => Some(ImageFormat::Bmp),
+        _ => None,
+    }
+}
