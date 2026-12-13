@@ -120,6 +120,13 @@ version = "0.1.0"
 [[package]]
 name = "copyr-screenshot"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "thiserror",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+]
 
 [[package]]
 name = "copyr-store"
