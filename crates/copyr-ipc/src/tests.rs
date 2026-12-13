@@ -1,0 +1,216 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::*;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_ipc_dir(label: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("copyr-ipc-test-{label}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    dir
+}
+
+fn s(items: &[&str]) -> Vec<String> {
+    items.iter().map(|v| (*v).to_string()).collect()
+}
+
+#[test]
+fn parses_all_copyq_aligned_cli_subcommands_and_flags() {
+    assert_eq!(parse_cli_args(&[]).expect("empty"), CliAction::RunDaemon);
+    assert_eq!(
+        parse_cli_args(&s(&["--version"])).expect("ver"),
+        CliAction::PrintVersion
+    );
+    assert_eq!(
+        parse_cli_args(&s(&["-h"])).expect("help"),
+        CliAction::PrintHelp
+    );
+
+    let cases: &[(&[&str], IpcRequest, bool)] = &[
+        (&["toggle"], IpcRequest::Toggle, false),
+        (&["show"], IpcRequest::Show, false),
+        (&["hide"], IpcRequest::Hide, false),
+        (&["show-at-cursor"], IpcRequest::ShowAtCursor, false),
+        (&["menu", "--autostart"], IpcRequest::Menu, true),
+        (
+            &["screenshot"],
+            IpcRequest::Screenshot { full_screen: false },
+            false,
+        ),
+        (
+            &["screenshot", "--full"],
+            IpcRequest::Screenshot { full_screen: true },
+            false,
+        ),
+        (&["next"], IpcRequest::CopyNext, false),
+        (&["previous"], IpcRequest::CopyPrevious, false),
+        (&["paste-next"], IpcRequest::PasteCopyNext, false),
+        (&["paste-previous"], IpcRequest::PasteCopyPrevious, false),
+        (&["paste-plain"], IpcRequest::PastePlain, false),
+        (&["disable"], IpcRequest::DisableStoring, false),
+        (&["enable"], IpcRequest::EnableStoring, false),
+        (&["toggle-storing"], IpcRequest::ToggleStoring, false),
+        (
+            &["list", "--limit", "15"],
+            IpcRequest::List { limit: 15 },
+            false,
+        ),
+        (&["read", "3"], IpcRequest::Read { index: 3 }, false),
+        (&["select", "2"], IpcRequest::Select { index: 2 }, false),
+        (&["reload"], IpcRequest::ReloadConfig, false),
+        (&["exit"], IpcRequest::Exit, false),
+    ];
+
+    for (argv, expected_req, expected_auto) in cases {
+        assert_eq!(
+            parse_cli_args(&s(argv)).unwrap_or_else(|e| panic!("args {argv:?}: {e}")),
+            CliAction::SendRequest {
+                request: expected_req.clone(),
+                autostart: *expected_auto,
+            }
+        );
+    }
+
+    assert!(parse_cli_args(&s(&["unknown-cmd"])).is_err());
+    assert!(parse_cli_args(&s(&["list", "--limit", "nan"])).is_err());
+    assert!(parse_cli_args(&s(&["read", "bad"])).is_err());
+}
+
+#[test]
+fn concurrent_instance_lock_allows_strictly_one_winner() {
+    let dir = temp_ipc_dir("flock");
+    let paths = ipc_paths_in_dir(&dir);
+
+    // Plant a stale dead socket file to verify cleanup upon lock acquisition.
+    fs::write(&paths.socket_path, b"stale").expect("write stale sock");
+
+    let threads = 20usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let winners = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Barrier::new(2));
+
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let p = paths.clone();
+        let b = Arc::clone(&barrier);
+        let w = Arc::clone(&winners);
+        let r = Arc::clone(&release);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            if let Some(_lock) = try_acquire_instance_lock(&p).expect("flock call") {
+                w.fetch_add(1, Ordering::AcqRel);
+                // Hold the lock until all peers have attempted acquisition.
+                r.wait();
+            }
+        }));
+    }
+
+    // Give all 20 threads time to race, then let the sole winner release its lock.
+    thread::sleep(Duration::from_millis(80));
+    release.wait();
+    for h in handles {
+        h.join().expect("join racer");
+    }
+
+    assert_eq!(winners.load(Ordering::Acquire), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unix_socket_server_client_roundtrip_latency_permissions_and_single_instance() {
+    let dir = temp_ipc_dir("roundtrip");
+    let paths = ipc_paths_in_dir(&dir);
+
+    let (lock, server) = spawn_ipc_server(&paths, |req| match req {
+        IpcRequest::Ping => IpcResponse::Ok {
+            message: Some(String::from("pong")),
+        },
+        IpcRequest::List { limit } => IpcResponse::HistoryList {
+            items: vec![HistorySummary {
+                index: 1,
+                id: 1,
+                kind: String::from("image"),
+                preview: format!("Screenshot limit={limit}"),
+                pinned: true,
+                source: String::from("screenshot"),
+                width: Some(640),
+                height: Some(480),
+            }],
+            storing_enabled: true,
+        },
+        IpcRequest::Read { index } => IpcResponse::ItemText {
+            text: format!("item-{index}"),
+        },
+        _ => IpcResponse::Ok { message: None },
+    })
+    .expect("spawn server");
+
+    // Socket must be owner-only 0600.
+    let mode = fs::metadata(&paths.socket_path)
+        .expect("sock meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Second server start must fail with AlreadyRunning.
+    assert!(matches!(
+        spawn_ipc_server(&paths, |_| IpcResponse::Ok { message: None }),
+        Err(IpcError::AlreadyRunning)
+    ));
+
+    // Measure 10 sequential roundtrips: average RTT must be well under 5ms.
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        let resp = send_ipc_request(&paths.socket_path, &IpcRequest::Ping, DEFAULT_IPC_TIMEOUT)
+            .expect("ping");
+        assert_eq!(
+            resp,
+            IpcResponse::Ok {
+                message: Some(String::from("pong"))
+            }
+        );
+    }
+    let avg_us = t0.elapsed().as_micros() / 10;
+    assert!(avg_us < 5_000, "expected <5ms avg IPC RTT, got {avg_us}us");
+
+    let list_resp = send_ipc_request(
+        &paths.socket_path,
+        &IpcRequest::List { limit: 5 },
+        DEFAULT_IPC_TIMEOUT,
+    )
+    .expect("list");
+    assert!(matches!(list_resp, IpcResponse::HistoryList { .. }));
+
+    let read_resp = send_ipc_request(
+        &paths.socket_path,
+        &IpcRequest::Read { index: 2 },
+        DEFAULT_IPC_TIMEOUT,
+    )
+    .expect("read");
+    assert_eq!(
+        read_resp,
+        IpcResponse::ItemText {
+            text: String::from("item-2")
+        }
+    );
+
+    shutdown_ipc_server(server);
+    drop(lock);
+
+    assert!(matches!(
+        send_ipc_request(&paths.socket_path, &IpcRequest::Ping, DEFAULT_IPC_TIMEOUT),
+        Err(IpcError::NotRunning(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
