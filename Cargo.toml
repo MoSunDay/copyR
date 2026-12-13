@@ -18,7 +18,6 @@ edition = "2021"
 rust-version = "1.100.1"
 license = "MIT"
 repository = "https://github.com/MoSunDay/copyR"
-homepage = "https://github.com/MoSunDay/copyR"
 description = "Pure Rust, pure Wayland (zero-X11) minimalist CopyQ replacement with clipboard history, CopyQ-compatible shortcuts, and native HiDPI screenshot capture."
 
 [workspace.lints.rust]
