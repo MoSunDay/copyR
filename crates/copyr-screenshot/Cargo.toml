@@ -10,7 +10,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+copyr-core.workspace = true
 libc.workspace = true
+png.workspace = true
 thiserror.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true

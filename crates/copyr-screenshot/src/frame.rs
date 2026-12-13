@@ -95,6 +95,8 @@ pub enum ScreenshotError {
     InvalidCrop,
     #[error("screenshot selection overlay is already active")]
     AlreadyActive,
+    #[error("PNG encoding error: {0}")]
+    PngEncode(String),
 }
 
 /// Map `wl_shm::Format` to a supported [`PixelFormat`].

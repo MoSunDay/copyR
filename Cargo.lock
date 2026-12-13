@@ -121,7 +121,9 @@ version = "0.1.0"
 name = "copyr-screenshot"
 version = "0.1.0"
 dependencies = [
+ "copyr-core",
  "libc",
+ "png",
  "thiserror",
  "wayland-client",
  "wayland-protocols",

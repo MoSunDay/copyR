@@ -42,6 +42,7 @@ toml = "0.9"
 sha2 = "0.10"
 rusqlite = { version = "0.37", features = ["bundled"] }
 libc = "0.2"
+png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 wayland-client = { version = "0.31", default-features = false }
 wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"] }
