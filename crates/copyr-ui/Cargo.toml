@@ -8,3 +8,10 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+ab_glyph.workspace = true
+copyr-config.workspace = true
+copyr-hotkeys.workspace = true
+fontdb.workspace = true
+tiny-skia.workspace = true
