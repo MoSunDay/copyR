@@ -133,34 +133,47 @@ pub fn is_secret_hint_bytes(bytes: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// Choose the highest-priority MIME from an offer.
-/// Images take precedence over HTML/URI/text so browser & WeChat image copies are never lost.
-pub fn select_preferred_mime(offered_mimes: &[String]) -> Option<MimeChoice> {
+/// Return an ordered fallback chain of candidate MIMEs from an offer.
+/// All supported raster image MIMEs are ordered before text MIMEs so browser/WeChat image copies
+/// never degrade to HTML snippets and can fall back if one image MIME returns empty bytes.
+pub fn select_candidate_mimes(offered_mimes: &[String]) -> Vec<MimeChoice> {
     const IMAGE_PRIORITY: &[&str] = &[
         "image/png",
+        "image/x-png",
         "image/webp",
         "image/jpeg",
         "image/jpg",
+        "image/pjpeg",
         "image/bmp",
         "image/x-bmp",
     ];
+    const TEXT_PRIORITY: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+
+    let mut out = Vec::new();
     for candidate in IMAGE_PRIORITY {
         if offered_mimes.iter().any(|m| m == candidate) {
-            return Some(MimeChoice::Image {
+            out.push(MimeChoice::Image {
                 mime: (*candidate).to_string(),
             });
         }
     }
-
-    const TEXT_PRIORITY: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+    if !out.is_empty() {
+        return out;
+    }
     for candidate in TEXT_PRIORITY {
         if offered_mimes.iter().any(|m| m == candidate) {
-            return Some(MimeChoice::Text {
+            out.push(MimeChoice::Text {
                 mime: (*candidate).to_string(),
             });
         }
     }
-    None
+    out
+}
+
+/// Choose the highest-priority MIME from an offer.
+/// Images take precedence over HTML/URI/text so browser & WeChat image copies are never lost.
+pub fn select_preferred_mime(offered_mimes: &[String]) -> Option<MimeChoice> {
+    select_candidate_mimes(offered_mimes).into_iter().next()
 }
 
 /// Decode raw bytes of an offered image MIME and normalize them to lossless `image/png`.
@@ -244,8 +257,8 @@ pub fn payload_bytes_for_mime<'a>(payload: &'a ClipboardPayload, mime: &str) -> 
 
 fn format_from_mime(mime: &str) -> Option<ImageFormat> {
     match mime {
-        "image/png" => Some(ImageFormat::Png),
-        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+        "image/png" | "image/x-png" => Some(ImageFormat::Png),
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => Some(ImageFormat::Jpeg),
         "image/webp" => Some(ImageFormat::WebP),
         "image/bmp" | "image/x-bmp" => Some(ImageFormat::Bmp),
         _ => None,

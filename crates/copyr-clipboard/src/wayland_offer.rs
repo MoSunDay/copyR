@@ -7,7 +7,7 @@ use wayland_client::{Connection, QueueHandle};
 
 use crate::mime::{
     has_password_hint_mime, has_unconditional_secret_mime, is_internal_offer, is_secret_hint_bytes,
-    make_text_payload, normalize_image_to_png, select_preferred_mime, ClipboardError,
+    make_text_payload, normalize_image_to_png, select_candidate_mimes, ClipboardError,
     ClipboardEvent, ClipboardPayload, MimeChoice, MonitorOptions, PASSWORD_HINT_MIME,
 };
 use crate::pipe::{create_cloexec_pipe, read_fd_with_timeout};
@@ -89,33 +89,45 @@ fn read_selected_payload(
     mimes: &[String],
     options: MonitorOptions,
 ) -> Result<Option<ClipboardPayload>, ClipboardError> {
-    let Some(choice) = select_preferred_mime(mimes) else {
+    let candidates = select_candidate_mimes(mimes);
+    if candidates.is_empty() {
         return Ok(None);
-    };
+    }
     let timeout = Duration::from_millis(options.read_timeout_ms);
-    match choice {
-        MimeChoice::Image { mime } => {
-            let raw = read_offer_mime(conn, offer, &mime, options.max_payload_bytes, timeout)?;
-            if raw.is_empty() {
-                return Ok(None);
+    let mut last_err: Option<ClipboardError> = None;
+
+    for choice in candidates {
+        match choice {
+            MimeChoice::Image { mime } => {
+                match read_offer_mime(conn, offer, &mime, options.max_payload_bytes, timeout) {
+                    Ok(raw) if !raw.is_empty() => {
+                        match normalize_image_to_png(&mime, &raw, options.max_payload_bytes) {
+                            Ok(payload) => return Ok(Some(payload)),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(err) => last_err = Some(err),
+                }
             }
-            Ok(Some(normalize_image_to_png(
-                &mime,
-                &raw,
-                options.max_payload_bytes,
-            )?))
+            MimeChoice::Text { mime } => {
+                match read_offer_mime(conn, offer, &mime, options.max_payload_bytes, timeout) {
+                    Ok(raw) if !raw.is_empty() => {
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if !text.is_empty() {
+                            return Ok(Some(make_text_payload(text)));
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(err) => last_err = Some(err),
+                }
+            }
         }
-        MimeChoice::Text { mime } => {
-            let raw = read_offer_mime(conn, offer, &mime, options.max_payload_bytes, timeout)?;
-            if raw.is_empty() {
-                return Ok(None);
-            }
-            let text = String::from_utf8_lossy(&raw).into_owned();
-            if text.is_empty() {
-                return Ok(None);
-            }
-            Ok(Some(make_text_payload(text)))
-        }
+    }
+
+    match last_err {
+        Some(err) => Err(err),
+        None => Ok(None),
     }
 }
 
