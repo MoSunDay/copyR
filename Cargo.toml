@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/copyr-core",
+    "crates/copyr-config",
+    "crates/copyr-store",
+    "crates/copyr-clipboard",
+    "crates/copyr-screenshot",
+    "crates/copyr-hotkeys",
+    "crates/copyr-ipc",
+    "crates/copyr-ui",
+    "crates/copyr-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/MoSunDay/copyR"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+copyr-core = { path = "crates/copyr-core" }
+copyr-config = { path = "crates/copyr-config" }
+copyr-store = { path = "crates/copyr-store" }
+copyr-clipboard = { path = "crates/copyr-clipboard" }
+copyr-screenshot = { path = "crates/copyr-screenshot" }
+copyr-hotkeys = { path = "crates/copyr-hotkeys" }
+copyr-ipc = { path = "crates/copyr-ipc" }
+copyr-ui = { path = "crates/copyr-ui" }
+
+anyhow = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

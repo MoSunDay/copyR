@@ -1,0 +1,25 @@
+[package]
+name = "copyr-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "copyr"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+copyr-core.workspace = true
+copyr-config.workspace = true
+copyr-store.workspace = true
+copyr-clipboard.workspace = true
+copyr-screenshot.workspace = true
+copyr-hotkeys.workspace = true
+copyr-ipc.workspace = true
+copyr-ui.workspace = true
