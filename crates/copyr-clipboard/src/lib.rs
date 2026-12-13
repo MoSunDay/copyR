@@ -1,13 +1,17 @@
 //! Pure Wayland clipboard monitoring, ownership serving, and virtual-keyboard paste.
 
 pub mod mime;
+pub mod paste_policy;
 pub mod pipe;
 pub mod pipeline;
 pub mod wayland_dispatch;
 pub mod wayland_loop;
 pub mod wayland_offer;
+pub mod wayland_paste;
 pub mod wayland_state;
 
+#[cfg(test)]
+mod paste_tests;
 #[cfg(test)]
 mod pipeline_tests;
 #[cfg(test)]
@@ -23,6 +27,11 @@ pub use mime::{
     MimeChoice, MonitorOptions, DEFAULT_MAX_PAYLOAD_BYTES, INTERNAL_MARKER_MIME,
     KEEPASS_SECRET_MIME, PASSWORD_HINT_MIME,
 };
+pub use paste_policy::{
+    choose_paste_shortcut, default_paste_plan, key_sequence_for_shortcut, minimal_paste_xkb_keymap,
+    PasteOutcome, PastePlan, PasteShortcut, ToplevelInfo, EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTSHIFT,
+    EVDEV_KEY_V, WL_KEYMAP_FORMAT_XKB_V1, XKB_MOD_CTRL, XKB_MOD_SHIFT,
+};
 pub use pipeline::{
     arm_self_suppression, default_pipeline_config, ingest_clipboard_event, ingest_screenshot_png,
     init_pipeline, set_storing_enabled, toggle_storing, IngestAction, IngestOutcome,
@@ -32,4 +41,7 @@ pub use pipeline::{
 pub use wayland_loop::{
     active_protocol, read_current_payload, set_clipboard_payload, shutdown_clipboard,
     spawn_wayland_clipboard, ClipboardHandle,
+};
+pub use wayland_paste::{
+    execute_wayland_paste, probe_virtual_keyboard_keymap, query_active_toplevel, send_virtual_paste,
 };
