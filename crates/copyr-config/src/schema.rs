@@ -176,7 +176,7 @@ pub fn default_screenshot_config() -> ScreenshotConfig {
         copy_to_clipboard: true,
         show_size_badge: true,
         dim_background: true,
-        notify_on_capture: true,
+        notify_on_capture: false,
     }
 }
 
