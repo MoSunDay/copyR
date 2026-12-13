@@ -112,6 +112,11 @@ dependencies = [
 [[package]]
 name = "copyr-hotkeys"
 version = "0.1.0"
+dependencies = [
+ "copyr-config",
+ "serde",
+ "thiserror",
+]
 
 [[package]]
 name = "copyr-ipc"
