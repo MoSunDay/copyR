@@ -60,6 +60,7 @@ echo "[3/4] Installing files under $PREFIX..."
 install -Dm755 "$BIN" "$PREFIX/bin/copyr"
 install -Dm644 "$ROOT/packaging/copyr.desktop" "$PREFIX/share/applications/copyr.desktop"
 install -Dm644 "$ROOT/packaging/copyr.svg" "$PREFIX/share/icons/hicolor/scalable/apps/copyr.svg"
+install -Dm644 "$ROOT/packaging/copyr.png" "$PREFIX/share/icons/hicolor/256x256/apps/copyr.png"
 install -Dm644 "$ROOT/packaging/copyr.service" "$PREFIX/share/copyr/copyr.service"
 
 if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
