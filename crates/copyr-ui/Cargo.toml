@@ -12,6 +12,13 @@ workspace = true
 [dependencies]
 ab_glyph.workspace = true
 copyr-config.workspace = true
+copyr-core.workspace = true
 copyr-hotkeys.workspace = true
 fontdb.workspace = true
+image.workspace = true
+libc.workspace = true
+thiserror.workspace = true
 tiny-skia.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+xkbcommon.workspace = true

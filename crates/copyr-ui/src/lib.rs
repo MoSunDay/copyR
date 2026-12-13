@@ -1,14 +1,23 @@
 //! Pure Wayland main history window, preview/editor, shortcut settings, and SNI tray menu.
 
 pub mod canvas;
+pub mod main_model;
+pub mod main_render;
+pub mod main_rows;
+pub mod main_state;
 pub mod prefs_model;
 pub mod prefs_render;
 pub mod prefs_shortcuts_tab;
 pub mod prefs_state;
 pub mod prefs_tabs;
 pub mod text;
+mod wayland_win_input;
+pub mod wayland_win_state;
+pub mod wayland_window;
 pub mod widgets;
 
+#[cfg(test)]
+mod main_tests;
 #[cfg(test)]
 mod prefs_tests;
 
@@ -18,6 +27,13 @@ pub use canvas::{
     blit_rgba_scaled, dark_palette, fill_rounded_rect, hit_test, pixmap_rgba_to_wl_argb8888,
     rect_contains, rgba, stroke_rounded_rect, HitTarget, ThemePalette, UiRect,
 };
+pub use main_model::{
+    decode_png_thumb, format_byte_size, format_short_time, init_main_view_state,
+    row_height_for_item, row_top_offset, total_list_height, visible_items, DecodedThumb,
+    MainCommand, MainEvent, MainViewState,
+};
+pub use main_render::render_main_window;
+pub use main_state::reduce_main_event;
 pub use prefs_model::{
     all_shortcut_conflicts, build_saved_config, filtered_app_rows, filtered_global_rows,
     init_prefs_state, BoolOption, CaptureModal, NumericStep, PrefsCommand, PrefsEvent, PrefsState,
@@ -26,4 +42,6 @@ pub use prefs_model::{
 pub use prefs_render::render_prefs_window;
 pub use prefs_state::reduce_prefs_event;
 pub use text::{draw_text_line, measure_text, system_font_chain};
+pub use wayland_win_state::WindowInputEvent;
+pub use wayland_window::{run_wayland_window, UiWindowError, WindowControl};
 pub use widgets::{draw_button, draw_input_box, draw_stepper_row, draw_toggle_row};
