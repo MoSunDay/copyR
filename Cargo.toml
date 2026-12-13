@@ -36,8 +36,11 @@ copyr-ipc = { path = "crates/copyr-ipc" }
 copyr-ui = { path = "crates/copyr-ui" }
 
 anyhow = "1.0"
+thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.10"
+rusqlite = { version = "0.37", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 opt-level = "z"

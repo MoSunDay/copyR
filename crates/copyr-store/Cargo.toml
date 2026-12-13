@@ -8,3 +8,9 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+copyr-core.workspace = true
+image.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
