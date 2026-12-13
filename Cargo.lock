@@ -353,6 +353,7 @@ dependencies = [
  "copyr-config",
  "copyr-core",
  "copyr-hotkeys",
+ "copyr-store",
  "fontdb",
  "image",
  "libc",

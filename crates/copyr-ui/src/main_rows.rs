@@ -8,6 +8,7 @@ use tiny_skia::Pixmap;
 use crate::canvas::{
     blit_rgba_scaled, fill_rounded_rect, stroke_rounded_rect, HitTarget, ThemePalette, UiRect,
 };
+use crate::main_editor_render::{render_inline_editor_card, INLINE_EDITOR_HEIGHT};
 use crate::main_model::{
     format_byte_size, format_short_time, row_height_for_item, DecodedThumb, MainEvent,
     MainViewState, ROW_GAP,
@@ -26,7 +27,7 @@ pub fn draw_history_list(
     pal: &ThemePalette,
     hits: &mut Vec<HitTarget<MainEvent>>,
 ) {
-    if filtered.is_empty() {
+    if filtered.is_empty() && !state.creating_new_item {
         let msg = if state.filter_query.is_empty() {
             "剪贴板历史为空 — 复制文本或按 Ctrl+Alt+A 截图即可自动记录"
         } else {
@@ -46,8 +47,34 @@ pub fn draw_history_list(
     }
 
     let mut y = area.y - state.scroll_y;
+    if state.creating_new_item {
+        let card = UiRect {
+            x: area.x,
+            y,
+            w: area.w,
+            h: INLINE_EDITOR_HEIGHT,
+        };
+        if y + card.h >= area.y && y <= area.y + area.h {
+            render_inline_editor_card(
+                pixmap,
+                card,
+                "新建文本条目 (Ctrl+N)",
+                &state.edit_buffer,
+                scale,
+                pal,
+                hits,
+            );
+        }
+        y += INLINE_EDITOR_HEIGHT + ROW_GAP;
+    }
+
     for (fidx, &(orig_idx, item)) in filtered.iter().enumerate() {
-        let row_h = row_height_for_item(item);
+        let is_editing_row = state.editing_item_id == Some(item.id);
+        let row_h = if is_editing_row {
+            INLINE_EDITOR_HEIGHT
+        } else {
+            row_height_for_item(item)
+        };
         if y + row_h < area.y {
             y += row_h + ROW_GAP;
             continue;
@@ -62,6 +89,19 @@ pub fn draw_history_list(
             w: area.w,
             h: row_h,
         };
+        if is_editing_row {
+            render_inline_editor_card(
+                pixmap,
+                card,
+                &format!("编辑条目 #{} (F2)", item.id),
+                &state.edit_buffer,
+                scale,
+                pal,
+                hits,
+            );
+            y += row_h + ROW_GAP;
+            continue;
+        }
         let is_selected = fidx == state.selected_pos || state.multi_selected_ids.contains(&item.id);
         draw_card_frame(pixmap, card, orig_idx, item, is_selected, state, scale, pal);
 

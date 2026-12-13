@@ -22,3 +22,6 @@ tiny-skia.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 xkbcommon.workspace = true
+
+[dev-dependencies]
+copyr-store.workspace = true

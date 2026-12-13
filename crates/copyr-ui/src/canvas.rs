@@ -155,6 +155,70 @@ pub fn blit_rgba_scaled(
     }
 }
 
+/// Blit an `RGBA8` image at 1:1 native pixel resolution clipped strictly to logical `viewport`.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgba_actual_clipped(
+    pixmap: &mut Pixmap,
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    viewport: UiRect,
+    scroll_y: f32,
+    scale: f32,
+) {
+    if src_w == 0 || src_h == 0 || src_rgba.len() < (src_w as usize * src_h as usize * 4) {
+        return;
+    }
+    let pw = pixmap.width() as usize;
+    let ph = pixmap.height() as usize;
+    let vx0 = (viewport.x * scale).round().max(0.0) as usize;
+    let vy0 = (viewport.y * scale).round().max(0.0) as usize;
+    let vw = (viewport.w * scale).round().max(1.0) as usize;
+    let vh = (viewport.h * scale).round().max(1.0) as usize;
+    let vx1 = (vx0 + vw).min(pw);
+    let vy1 = (vy0 + vh).min(ph);
+    if vx0 >= vx1 || vy0 >= vy1 {
+        return;
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let x_pad = vw.saturating_sub(sw) / 2;
+    let y_pad = vh.saturating_sub(sh) / 2;
+    let src_x_off = sw.saturating_sub(vw) / 2;
+    let max_scroll_px = sh.saturating_sub(vh);
+    let src_y_off = ((scroll_y * scale).round().max(0.0) as usize).min(max_scroll_px);
+
+    let dst_data = pixmap.data_mut();
+    for py in vy0..vy1 {
+        let ry = py - vy0;
+        if ry < y_pad {
+            continue;
+        }
+        let sy = ry - y_pad + src_y_off;
+        if sy >= sh {
+            break;
+        }
+        for px in vx0..vx1 {
+            let rx = px - vx0;
+            if rx < x_pad {
+                continue;
+            }
+            let sx = rx - x_pad + src_x_off;
+            if sx >= sw {
+                break;
+            }
+            let soff = (sy * sw + sx) * 4;
+            let doff = (py * pw + px) * 4;
+            let a = u16::from(src_rgba[soff + 3]);
+            let pr = ((u16::from(src_rgba[soff]) * a + 127) / 255) as u8;
+            let pg = ((u16::from(src_rgba[soff + 1]) * a + 127) / 255) as u8;
+            let pb = ((u16::from(src_rgba[soff + 2]) * a + 127) / 255) as u8;
+            dst_data[doff..doff + 4].copy_from_slice(&[pr, pg, pb, a as u8]);
+        }
+    }
+}
+
 /// Convert premultiplied `RGBA8888` `tiny_skia::Pixmap` bytes into Wayland `wl_shm::Format::Argb8888`.
 pub fn pixmap_rgba_to_wl_argb8888(pixmap: &Pixmap, out_argb: &mut [u8]) {
     let src = pixmap.data();

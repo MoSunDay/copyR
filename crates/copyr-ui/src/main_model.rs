@@ -5,6 +5,10 @@ use copyr_core::{filter_items, ClipboardItem, HistoryState, ItemContent};
 use copyr_hotkeys::Shortcut;
 use image::ImageFormat;
 
+use crate::main_overlays::{
+    ClipboardSnapshotView, ContextMenuAction, ContextMenuState, DetailModal, PreviewZoomMode,
+};
+
 /// Decoded RGBA8 thumbnail ready for zero-copy HiDPI blitting in list & tray views.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedThumb {
@@ -23,8 +27,13 @@ pub struct MainViewState {
     pub scroll_y: f32,
     pub storing_enabled: bool,
     pub show_preview: bool,
+    pub preview_zoom: PreviewZoomMode,
+    pub preview_scroll_y: f32,
+    pub creating_new_item: bool,
     pub editing_item_id: Option<u64>,
     pub edit_buffer: String,
+    pub detail_modal: Option<DetailModal>,
+    pub context_menu: Option<ContextMenuState>,
     pub window_width: u32,
     pub window_height: u32,
     pub activate_single_click: bool,
@@ -61,6 +70,17 @@ pub enum MainEvent {
     ToolbarToggleStoring,
     ToolbarNewItem,
     ToolbarPreferences,
+    SaveInlineEdit,
+    CancelInlineEdit,
+    TogglePreviewZoom,
+    ScrollPreview(f32),
+    SaveSelectedImagePng,
+    CopyCurrentItem,
+    EditCurrentItem,
+    OpenClipboardModal(ClipboardSnapshotView),
+    CloseModal,
+    ContextMenuSelect(ContextMenuAction),
+    DismissContextMenu,
     WindowResized {
         width: u32,
         height: u32,
@@ -76,7 +96,9 @@ pub enum MainCommand {
     PasteClipboardAsNewItem,
     DeleteItems(Vec<u64>),
     NewTextItem,
+    CreateTextItem { text: String },
     SaveEditItem { id: u64, text: String },
+    SaveImageAsPng(u64),
     MoveItemUp(u64),
     MoveItemDown(u64),
     MoveItemToTop(u64),
@@ -103,8 +125,13 @@ pub fn init_main_view_state(cfg: &CopyrConfig) -> MainViewState {
         scroll_y: 0.0,
         storing_enabled: cfg.history.store_enabled,
         show_preview: false,
+        preview_zoom: PreviewZoomMode::Fit,
+        preview_scroll_y: 0.0,
+        creating_new_item: false,
         editing_item_id: None,
         edit_buffer: String::new(),
+        detail_modal: None,
+        context_menu: None,
         window_width: cfg.behavior.window_width,
         window_height: cfg.behavior.window_height,
         activate_single_click: cfg.behavior.activate_single_click,
@@ -114,6 +141,11 @@ pub fn init_main_view_state(cfg: &CopyrConfig) -> MainViewState {
         close_on_unfocus: cfg.behavior.close_on_unfocus,
         status_notice: None,
     }
+}
+
+/// Return `true` when either an existing row (`F2`) or a new top item (`Ctrl+N`) is being edited.
+pub fn is_inline_editing(state: &MainViewState) -> bool {
+    state.creating_new_item || state.editing_item_id.is_some()
 }
 
 /// Decode raw PNG thumbnail bytes into an `RGBA8` [`DecodedThumb`].

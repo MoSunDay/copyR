@@ -1,7 +1,12 @@
 //! Pure Wayland main history window, preview/editor, shortcut settings, and SNI tray menu.
 
 pub mod canvas;
+pub mod main_editor_render;
+mod main_key_state;
+pub mod main_modal_render;
 pub mod main_model;
+pub mod main_overlays;
+pub mod main_preview_render;
 pub mod main_render;
 pub mod main_rows;
 pub mod main_state;
@@ -19,20 +24,29 @@ pub mod widgets;
 #[cfg(test)]
 mod main_tests;
 #[cfg(test)]
+mod overlay_tests;
+#[cfg(test)]
 mod prefs_tests;
 
 pub const CRATE_NAME: &str = "copyr-ui";
 
 pub use canvas::{
-    blit_rgba_scaled, dark_palette, fill_rounded_rect, hit_test, pixmap_rgba_to_wl_argb8888,
-    rect_contains, rgba, stroke_rounded_rect, HitTarget, ThemePalette, UiRect,
+    blit_rgba_actual_clipped, blit_rgba_scaled, dark_palette, fill_rounded_rect, hit_test,
+    pixmap_rgba_to_wl_argb8888, rect_contains, rgba, stroke_rounded_rect, HitTarget, ThemePalette,
+    UiRect,
 };
 pub use main_model::{
-    decode_png_thumb, format_byte_size, format_short_time, init_main_view_state,
+    decode_png_thumb, format_byte_size, format_short_time, init_main_view_state, is_inline_editing,
     row_height_for_item, row_top_offset, total_list_height, visible_items, DecodedThumb,
     MainCommand, MainEvent, MainViewState,
 };
-pub use main_render::render_main_window;
+pub use main_overlays::{
+    build_clipboard_modal_rows, build_context_menu_entries, build_item_metadata_rows,
+    default_png_export_name, export_png_atomically, source_label, wrap_text_lines,
+    ClipboardSnapshotView, ContextMenuAction, ContextMenuState, DetailModal, PreviewZoomMode,
+};
+pub use main_preview_render::compute_main_layout;
+pub use main_render::{render_main_window, render_main_window_with_previews};
 pub use main_state::reduce_main_event;
 pub use prefs_model::{
     all_shortcut_conflicts, build_saved_config, filtered_app_rows, filtered_global_rows,
