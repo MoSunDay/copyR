@@ -93,6 +93,8 @@ pub enum ScreenshotError {
     ShmIo(#[from] std::io::Error),
     #[error("empty or out-of-bounds crop rectangle")]
     InvalidCrop,
+    #[error("screenshot selection overlay is already active")]
+    AlreadyActive,
 }
 
 /// Map `wl_shm::Format` to a supported [`PixelFormat`].
