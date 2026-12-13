@@ -305,11 +305,18 @@ fn apply_copyq_global_commands(
         if !is_global {
             continue;
         }
-        let Some(internal_id) = fields.get("InternalId") else {
-            continue;
-        };
-        let Some(mapped) = map_global_command_id(internal_id) else {
-            report.skipped_keys.push(format!("Commands.{internal_id}"));
+        let mapped = fields
+            .get("InternalId")
+            .and_then(|id| map_global_command_id(id))
+            .or_else(|| {
+                fields
+                    .get("Command")
+                    .and_then(|c| map_global_command_body(c))
+            });
+        let Some(mapped) = mapped else {
+            if let Some(id) = fields.get("InternalId") {
+                report.skipped_keys.push(format!("Commands.{id}"));
+            }
             continue;
         };
         let Some(raw_shortcut) = fields.get("GlobalShortcut") else {
@@ -365,6 +372,21 @@ fn map_global_command_id(internal_id: &str) -> Option<&'static str> {
         "copyq_global_paste_copy_previous" => Some("paste_copy_previous"),
         "copyq_global_paste_clipboard_plain" => Some("paste_clipboard_plain"),
         _ => None,
+    }
+}
+
+fn map_global_command_body(cmd: &str) -> Option<&'static str> {
+    let lower = cmd.to_ascii_lowercase();
+    if lower.contains("screenshotselect") {
+        Some("screenshot")
+    } else if lower.contains("screenshot(") {
+        Some("screenshot_full")
+    } else if lower.contains("menu(") {
+        Some("menu")
+    } else if lower.contains("toggle(") {
+        Some("toggle")
+    } else {
+        None
     }
 }
 

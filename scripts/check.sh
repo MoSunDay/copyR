@@ -18,10 +18,10 @@ if (( violations > 0 )); then
 fi
 echo "OK: all Rust source files <= 400 lines"
 
-echo "[2/5] Checking zero X11 dependency policy..."
-if cargo tree --workspace --edges normal 2>/dev/null | grep -iE '\b(x11rb|x11-dl|x11|xcb|arboard)\b' >/dev/null; then
+echo "[2/5] Checking zero X11 dependency policy (normal + dev)..."
+if cargo tree --workspace --edges normal,dev 2>/dev/null | grep -iE '\b(x11rb|x11-dl|x11|xcb|arboard)\b' >/dev/null; then
   echo "FAIL: forbidden X11 dependency detected in workspace dependency tree!"
-  cargo tree --workspace --edges normal | grep -iE '\b(x11rb|x11-dl|x11|xcb|arboard)\b'
+  cargo tree --workspace --edges normal,dev | grep -iE '\b(x11rb|x11-dl|x11|xcb|arboard)\b'
   exit 1
 fi
 echo "OK: zero X11 dependencies"
@@ -32,7 +32,7 @@ cargo fmt --all -- --check
 echo "[4/5] Running clippy (-D warnings)..."
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "[5/5] Running workspace tests..."
-cargo test --workspace
+echo "[5/5] Running workspace tests in headless mode (detached from Wayland/X11/DBus)..."
+WAYLAND_DISPLAY="" DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" cargo test --workspace
 
 echo "ALL CHECKS PASSED"
