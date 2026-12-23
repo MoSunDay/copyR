@@ -26,6 +26,9 @@ use crate::daemon_state::{
 };
 use crate::popup_host::spawn_prefs_window;
 use crate::screenshot_flow::now_epoch_ms;
+use crate::video_flow::{
+    open_video_item_xdg, start_or_toggle_daemon_recording, RecordRequestParams,
+};
 
 struct MainWindowCtx {
     ui_state: MainViewState,
@@ -34,6 +37,7 @@ struct MainWindowCtx {
     full_images: HashMap<String, DecodedThumb>,
     deferred_activate: Option<(u64, bool)>,
     deferred_screenshot: bool,
+    deferred_record: bool,
     deferred_prefs: bool,
 }
 
@@ -69,6 +73,7 @@ pub fn spawn_main_window(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc::Sen
                 full_images: HashMap::new(),
                 deferred_activate: None,
                 deferred_screenshot: false,
+                deferred_record: false,
                 deferred_prefs: false,
             });
 
@@ -87,6 +92,7 @@ pub fn spawn_main_window(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc::Sen
                     };
                     let mut c = ctx.borrow_mut();
                     c.ui_state.storing_enabled = st.pipeline.storing_enabled;
+                    c.ui_state.recording_active = st.active_recording.is_some();
                     sync_thumb_map(&st.store_paths, &st.history, &mut c.thumbs, None);
                     if c.ui_state.show_preview {
                         let vis = visible_items(&c.ui_state, &st.history);
@@ -189,7 +195,12 @@ pub fn spawn_main_window(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc::Sen
                 let _ = activate_item_by_id(&shared, item_id, paste);
             }
             if c.deferred_screenshot {
+                thread::sleep(Duration::from_millis(50));
                 let _ = run_daemon_screenshot(&shared, false);
+            }
+            if c.deferred_record {
+                thread::sleep(Duration::from_millis(50));
+                let _ = start_or_toggle_daemon_recording(&shared, RecordRequestParams::default());
             }
             if c.deferred_prefs {
                 spawn_prefs_window(Arc::clone(&shared));
@@ -282,6 +293,15 @@ fn handle_main_command(
         MainCommand::TriggerScreenshot => {
             c.deferred_screenshot = true;
             return WindowControl::Close;
+        }
+        MainCommand::ToggleVideoRecord => {
+            c.deferred_record = true;
+            return WindowControl::Close;
+        }
+        MainCommand::OpenVideoFile(id) => {
+            if let Some(path) = open_video_item_xdg(shared, id) {
+                c.ui_state.status_notice = Some(format!("已调用播放器打开: {path}"));
+            }
         }
         MainCommand::OpenPreferences => {
             c.deferred_prefs = true;

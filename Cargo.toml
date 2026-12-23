@@ -6,6 +6,7 @@ members = [
     "crates/copyr-store",
     "crates/copyr-clipboard",
     "crates/copyr-screenshot",
+    "crates/copyr-video",
     "crates/copyr-hotkeys",
     "crates/copyr-ipc",
     "crates/copyr-ui",
@@ -32,6 +33,7 @@ copyr-config = { path = "crates/copyr-config" }
 copyr-store = { path = "crates/copyr-store" }
 copyr-clipboard = { path = "crates/copyr-clipboard" }
 copyr-screenshot = { path = "crates/copyr-screenshot" }
+copyr-video = { path = "crates/copyr-video" }
 copyr-hotkeys = { path = "crates/copyr-hotkeys" }
 copyr-ipc = { path = "crates/copyr-ipc" }
 copyr-ui = { path = "crates/copyr-ui" }

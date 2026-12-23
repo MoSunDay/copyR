@@ -126,6 +126,30 @@ pub(crate) fn draw_history_screenshot_tab(
         pal,
         hits,
     );
+    y = draw_stepper_row(
+        pixmap,
+        area,
+        y,
+        "录屏帧率 (video.fps)",
+        &format!("{} fps", cfg.video.fps),
+        PrefsEvent::StepNumber(NumericStep::VideoFps(-5)),
+        PrefsEvent::StepNumber(NumericStep::VideoFps(5)),
+        scale,
+        pal,
+        hits,
+    );
+    y = draw_stepper_row(
+        pixmap,
+        area,
+        y,
+        "单次录屏最长时长 (秒)",
+        &format!("{} s", cfg.video.max_duration_secs),
+        PrefsEvent::StepNumber(NumericStep::VideoMaxSecs(-30)),
+        PrefsEvent::StepNumber(NumericStep::VideoMaxSecs(30)),
+        scale,
+        pal,
+        hits,
+    );
 
     let toggles = [
         (
@@ -167,6 +191,31 @@ pub(crate) fn draw_history_screenshot_tab(
             "截图完成后发送桌面通知",
             cfg.screenshot.notify_on_capture,
             BoolOption::ScreenshotNotify,
+        ),
+        (
+            "录屏包含鼠标光标 (video.include_cursor)",
+            cfg.video.include_cursor,
+            BoolOption::VideoIncludeCursor,
+        ),
+        (
+            "录屏显示悬浮停止控制条 HUD",
+            cfg.video.show_hud,
+            BoolOption::VideoShowHud,
+        ),
+        (
+            "录屏 MP4 自动记录进剪贴板历史",
+            cfg.video.record_to_history,
+            BoolOption::VideoRecordHistory,
+        ),
+        (
+            "录屏 MP4 自动写入系统剪贴板 (文件 URI)",
+            cfg.video.copy_to_clipboard,
+            BoolOption::VideoCopyClipboard,
+        ),
+        (
+            "录屏完成后发送桌面通知",
+            cfg.video.notify_on_capture,
+            BoolOption::VideoNotify,
         ),
     ];
     for (label, value, opt) in toggles {

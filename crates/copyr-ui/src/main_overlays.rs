@@ -62,6 +62,7 @@ pub enum ContextMenuAction {
     TogglePin,
     EditText,
     SavePng,
+    OpenVideo,
     MoveToTop,
     Delete,
 }
@@ -76,6 +77,7 @@ pub fn build_context_menu_entries(item: &ClipboardItem) -> Vec<(&'static str, Co
     let fourth = match item.content {
         ItemContent::Text { .. } => ("编辑文本 (F2)", ContextMenuAction::EditText),
         ItemContent::Image { .. } => ("另存为 PNG", ContextMenuAction::SavePng),
+        ItemContent::Video { .. } => ("打开播放 (MP4)", ContextMenuAction::OpenVideo),
     };
     vec![
         ("激活并粘贴 (Enter)", ContextMenuAction::Activate),
@@ -113,6 +115,7 @@ pub fn apply_context_menu_action(
             None
         }
         ContextMenuAction::SavePng => Some(MainCommand::SaveImageAsPng(id)),
+        ContextMenuAction::OpenVideo => Some(MainCommand::OpenVideoFile(id)),
         ContextMenuAction::MoveToTop => Some(MainCommand::MoveItemToTop(id)),
         ContextMenuAction::Delete => Some(MainCommand::DeleteItems(vec![id])),
     };
@@ -124,6 +127,7 @@ pub fn source_label(source: ItemSource) -> &'static str {
     match source {
         ItemSource::Clipboard => "系统剪贴板",
         ItemSource::Screenshot => "copyR 截图",
+        ItemSource::VideoCapture => "copyR 录屏",
         ItemSource::Manual => "手动新建/编辑",
     }
 }
@@ -133,6 +137,7 @@ pub fn build_item_metadata_rows(item: &ClipboardItem) -> Vec<(String, String)> {
     let mime = match &item.content {
         ItemContent::Text { .. } => String::from("text/plain; charset=utf-8"),
         ItemContent::Image { meta } => meta.mime.clone(),
+        ItemContent::Video { meta } => meta.mime.clone(),
     };
     let short_digest: String = item.content_hash.chars().take(16).collect();
     let mut rows = vec![
@@ -177,6 +182,21 @@ pub fn build_item_metadata_rows(item: &ClipboardItem) -> Vec<(String, String)> {
                 format!("{} × {} px", meta.width, meta.height),
             ));
             rows.push((String::from("文件体积"), format_byte_size(meta.byte_len)));
+        }
+        ItemContent::Video { meta } => {
+            rows.push((
+                String::from("视频规格"),
+                format!("{} × {} px · {} fps", meta.width, meta.height, meta.fps),
+            ));
+            rows.push((
+                String::from("时长 / 体积"),
+                format!(
+                    "{:.1}s · {}",
+                    (meta.duration_ms as f64) / 1000.0,
+                    format_byte_size(meta.byte_len)
+                ),
+            ));
+            rows.push((String::from("MP4 路径"), meta.file_path.clone()));
         }
     }
     rows

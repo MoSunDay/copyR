@@ -269,6 +269,7 @@ dependencies = [
  "copyr-screenshot",
  "copyr-store",
  "copyr-ui",
+ "copyr-video",
  "tiny-skia",
 ]
 
@@ -365,6 +366,20 @@ dependencies = [
  "wayland-protocols-wlr",
  "xkbcommon",
  "zbus",
+]
+
+[[package]]
+name = "copyr-video"
+version = "0.1.0"
+dependencies = [
+ "copyr-core",
+ "copyr-screenshot",
+ "libc",
+ "thiserror",
+ "tiny-skia",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

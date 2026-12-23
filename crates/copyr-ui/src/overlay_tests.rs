@@ -324,3 +324,68 @@ fn f4_metadata_ctrl_shift_c_clipboard_modal_and_context_menu_work_end_to_end() {
     assert!(s7.context_menu.is_none());
     assert_eq!(cmd_menu, Some(MainCommand::SaveImageAsPng(2)));
 }
+
+#[test]
+fn video_card_f7_preview_context_menu_and_record_toolbar_render_cleanly() {
+    let policy = default_history_policy();
+    let table = default_app_shortcut_table();
+    let poster = test_png(320, 180);
+    let vhash = copyr_core::hash_video_mp4(b"mp4-ui-demo");
+    let vmeta = copyr_core::VideoMeta {
+        width: 1280,
+        height: 720,
+        duration_ms: 14_000,
+        frame_count: 420,
+        fps: 30,
+        byte_len: 1_850_000,
+        mime: String::from("video/mp4"),
+        file_path: String::from("/home/m/Videos/copyr-video-20261223-224800.mp4"),
+    };
+    let h = push_item(
+        &empty_history(),
+        text_draft("Wayland MP4 录屏测试笔记", ItemSource::Clipboard),
+        &policy,
+        10,
+    )
+    .state;
+    let h = push_item(
+        &h,
+        image_draft_from_png(&poster, 320, 180, ItemSource::Screenshot),
+        &policy,
+        20,
+    )
+    .state;
+    let h = push_item(
+        &h,
+        copyr_core::video_draft_from_mp4(vhash.clone(), vmeta, ItemSource::VideoCapture),
+        &policy,
+        30,
+    )
+    .state;
+
+    let mut state = init_main_view_state(&default_config());
+    state.show_preview = true;
+    let mut thumbs = HashMap::new();
+    thumbs.insert(vhash, decode_png_thumb(&poster).expect("poster"));
+    thumbs.insert(
+        hash_image_png(&poster),
+        decode_png_thumb(&poster).expect("shot"),
+    );
+
+    let scale = 1.5f32;
+    let mut pixmap = Pixmap::new((900.0 * scale) as u32, (520.0 * scale) as u32).unwrap();
+    let hits = render_main_window(&mut pixmap, 900.0, 520.0, scale, &state, &h, &thumbs);
+    assert!(hits.iter().any(|t| t.event == MainEvent::ToolbarRecord));
+    assert!(hits.iter().any(|t| t.event == MainEvent::OpenSelectedVideo));
+
+    if let Ok(dump) = std::env::var("COPYR_DUMP_UI_VIDEO_PNG") {
+        if let Some(img) = RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.take()) {
+            let _ = img.save(dump);
+        }
+    }
+
+    let (_, cmd_play) = reduce_main_event(&state, &h, MainEvent::OpenSelectedVideo, &table);
+    assert_eq!(cmd_play, Some(MainCommand::OpenVideoFile(3)));
+    let (_, cmd_rec) = reduce_main_event(&state, &h, MainEvent::ToolbarRecord, &table);
+    assert_eq!(cmd_rec, Some(MainCommand::ToggleVideoRecord));
+}

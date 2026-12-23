@@ -173,3 +173,69 @@ fn reentrancy_guard_blocks_concurrent_overlay_until_released() {
     drop(guard);
     let _second = try_acquire_overlay_slot().expect("re-acquire after drop succeeds");
 }
+
+#[test]
+fn recording_mode_overlay_renders_crimson_border_and_rec_badge() {
+    let mut rgba = vec![0u8; 480 * 300 * 4];
+    for y in 0..300usize {
+        for x in 0..480usize {
+            let off = (y * 480 + x) * 4;
+            rgba[off] = (60 + (x * 120 / 480)) as u8;
+            rgba[off + 1] = (90 + (y * 100 / 300)) as u8;
+            rgba[off + 2] = 175;
+            rgba[off + 3] = 255;
+        }
+    }
+    let frame = CapturedFrame {
+        output: OutputInfo {
+            name: String::from("eDP-1"),
+            description: String::new(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 320,
+            logical_height: 200,
+            physical_width: 480,
+            physical_height: 300,
+            scale_x: 1.5,
+            scale_y: 1.5,
+            transform: OutputTransform::Normal,
+        },
+        width: 480,
+        height: 300,
+        rgba,
+        protocol: CaptureProtocol::ExtImageCopyCaptureV1,
+    };
+    let backdrop = precompute_backdrop(&frame);
+    let mut out = vec![0u8; 480 * 300 * 4];
+    let mut opts = default_overlay_options();
+    opts.recording_mode = true;
+    render_overlay_frame(
+        &backdrop,
+        Some(PixelRect {
+            x: 80,
+            y: 70,
+            width: 301,
+            height: 171,
+        }),
+        opts,
+        1.5,
+        &mut out,
+    );
+    // Outer edge (78, 120) must be crimson BGRA [68, 68, 239, 255].
+    let off = (120 * 480 + 78) * 4;
+    assert_eq!(&out[off..off + 4], &[68, 68, 239, 255]);
+
+    if let Ok(dump) = std::env::var("COPYR_DUMP_REC_OVERLAY_PNG") {
+        let mut rgba_out = vec![0u8; out.len()];
+        for (src, dst) in out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba_out.as_chunks_mut::<4>().0)
+        {
+            *dst = [src[2], src[1], src[0], 255];
+        }
+        let png = encode_rgba_to_png_fast(&rgba_out, 480, 300).expect("encode overlay png");
+        let _ = std::fs::write(dump, png);
+    }
+}

@@ -1,6 +1,7 @@
 //! copyR entry point: pure Rust, pure Wayland minimalist CopyQ replacement.
 
 pub mod daemon;
+pub mod daemon_helpers;
 pub mod daemon_state;
 pub mod migrate;
 pub mod popup_host;
@@ -8,6 +9,10 @@ pub mod screenshot_flow;
 #[cfg(test)]
 mod soak_tests;
 pub mod ui_host;
+pub mod video_commit;
+pub mod video_flow;
+#[cfg(test)]
+mod video_flow_tests;
 
 use std::process::{Command, Stdio};
 use std::thread;
@@ -26,6 +31,7 @@ use copyr_store::{default_data_dir, load_history, store_paths};
 use crate::daemon::run_daemon;
 use crate::migrate::run_import_copyq_cli;
 use crate::screenshot_flow::run_screenshot_workflow;
+use crate::video_flow::{run_standalone_record, RecordRequestParams};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,15 +54,18 @@ fn main() -> Result<()> {
 
 fn dispatch_cli_request(request: IpcRequest, autostart: bool) -> Result<()> {
     let ipc_paths = default_ipc_paths()?;
-    match send_ipc_request(&ipc_paths.socket_path, &request, DEFAULT_IPC_TIMEOUT) {
+    let timeout = match &request {
+        IpcRequest::Screenshot { .. } | IpcRequest::Record { .. } => Duration::from_secs(600),
+        IpcRequest::RecordStop | IpcRequest::RecordCancel => Duration::from_secs(60),
+        _ => DEFAULT_IPC_TIMEOUT,
+    };
+    match send_ipc_request(&ipc_paths.socket_path, &request, timeout) {
         Ok(resp) => print_ipc_response(resp),
         Err(IpcError::NotRunning(_)) if autostart => {
             spawn_detached_daemon()?;
             for _ in 0..30 {
                 thread::sleep(Duration::from_millis(50));
-                if let Ok(resp) =
-                    send_ipc_request(&ipc_paths.socket_path, &request, DEFAULT_IPC_TIMEOUT)
-                {
+                if let Ok(resp) = send_ipc_request(&ipc_paths.socket_path, &request, timeout) {
                     return print_ipc_response(resp);
                 }
             }
@@ -65,6 +74,28 @@ fn dispatch_cli_request(request: IpcRequest, autostart: bool) -> Result<()> {
         Err(IpcError::NotRunning(_)) if matches!(request, IpcRequest::Screenshot { .. }) => {
             if let IpcRequest::Screenshot { full_screen } = request {
                 run_standalone_screenshot(full_screen)
+            } else {
+                Ok(())
+            }
+        }
+        Err(IpcError::NotRunning(_)) if matches!(request, IpcRequest::Record { .. }) => {
+            if let IpcRequest::Record {
+                full_screen,
+                region,
+                fps,
+                max_secs,
+                output_path,
+                include_cursor,
+            } = request
+            {
+                run_standalone_record(RecordRequestParams {
+                    full_screen,
+                    region,
+                    fps,
+                    max_secs,
+                    output_path,
+                    include_cursor,
+                })
             } else {
                 Ok(())
             }
@@ -120,6 +151,41 @@ fn print_ipc_response(resp: IpcResponse) -> Result<()> {
             content_hash,
         } => {
             println!("image/png {width}x{height} {byte_len} bytes sha256={content_hash}");
+            Ok(())
+        }
+        IpcResponse::ItemVideo {
+            width,
+            height,
+            duration_ms,
+            fps,
+            frame_count,
+            byte_len,
+            content_hash,
+            file_path,
+        } => {
+            println!(
+                "video/mp4 {width}x{height} {:.1}s ({frame_count}f@{fps}fps) {byte_len} bytes sha256={content_hash} path={file_path}",
+                (duration_ms as f64) / 1000.0
+            );
+            Ok(())
+        }
+        IpcResponse::RecordStatus {
+            active,
+            width,
+            height,
+            elapsed_ms,
+            frame_count,
+            output_path,
+        } => {
+            if active {
+                println!(
+                    "recording {width}x{height} {:.1}s ({frame_count} frames) -> {}",
+                    (elapsed_ms as f64) / 1000.0,
+                    output_path.as_deref().unwrap_or("")
+                );
+            } else {
+                println!("idle");
+            }
             Ok(())
         }
         IpcResponse::Error { code, message } => anyhow::bail!("{code}: {message}"),

@@ -46,6 +46,16 @@ copy_to_clipboard = true
 show_size_badge = true
 dim_background = true
 notify_on_capture = false
+
+[video]
+fps = 20
+crf = 24
+include_cursor = true
+record_to_history = true
+copy_to_clipboard = true
+show_hud = true
+notify_on_capture = false
+encoder = "auto"
 EOF
 
 echo "=== [1/4] Building copyr & auditing zero X11 dependencies ==="
@@ -68,9 +78,13 @@ echo ""
 echo "=== [2/4] Running live Wayland & SNI crate integration tests ==="
 cargo test -p copyr-clipboard -- --ignored --test-threads=1 --nocapture
 cargo test -p copyr-screenshot -- --ignored --test-threads=1 --nocapture
-cargo test -p copyr-app -- --ignored --test-threads=1 --nocapture
-cargo test -p copyr-ui -- --ignored --test-threads=1 --nocapture
-echo "PASS [2/4]: all 7 live Wayland/SNI integration tests passed"
+cargo test -p copyr-video -- --ignored --test-threads=1 --nocapture
+cargo test -p copyr-app live_wayland -- --ignored --test-threads=1 --nocapture
+cargo test -p copyr-ui live_ -- --ignored --test-threads=1 --nocapture
+if command -v dbus-run-session >/dev/null 2>&1; then
+  dbus-run-session -- cargo test -p copyr-ui sni_tray_auto_reregisters_across_watcher_restart -- --ignored --test-threads=1 --nocapture
+fi
+echo "PASS [2/4]: all live Wayland/Video/SNI integration tests passed"
 
 echo ""
 echo "=== [3/4] Running isolated live copyr daemon E2E matrix ==="
@@ -172,7 +186,48 @@ run_cli previous >/dev/null
 run_cli reload >/dev/null
 echo "  PASS 3e: CLI select (text + PNG), next, previous, reload verified"
 
-# 3f: Restart persistence check (SQLite WAL + PNG blobs survive daemon restart)
+# 3f: Built-in region MP4 screen recording via IPC (-g) -> exact crop + history + FileUri + avdec_h264 + cancel
+[[ "$(run_cli record status)" == "idle" ]] || { echo "FAIL: expected idle before record"; exit 1; }
+COUNT_BEFORE_VID="$(run_cli list --limit 200 | grep -cE '^ *[0-9]+' || true)"
+REC_MP4="$TMP/e2e-recording.mp4"
+REC_START_OUT="$(run_cli record -g "120,80 640x400" --fps 20 --output "$REC_MP4")"
+[[ "$REC_START_OUT" == recording\ started* ]] || { echo "FAIL: unexpected record start: $REC_START_OUT"; exit 1; }
+sleep 1.4
+REC_STATUS_OUT="$(run_cli record status)"
+[[ "$REC_STATUS_OUT" == recording* ]] || { echo "FAIL: expected active recording status: $REC_STATUS_OUT"; exit 1; }
+REC_STOP_OUT="$(run_cli record stop)"
+[[ "$REC_STOP_OUT" == recorded*MP4* ]] || { echo "FAIL: unexpected record stop: $REC_STOP_OUT"; exit 1; }
+[[ -s "$REC_MP4" ]] || { echo "FAIL: MP4 file missing or empty: $REC_MP4"; exit 1; }
+if command -v gst-launch-1.0 >/dev/null 2>&1; then
+  gst-launch-1.0 -q filesrc location="$REC_MP4" ! qtdemux ! avdec_h264 ! fakesink
+fi
+if [[ -n "${COPYR_E2E_DUMP_MP4:-}" ]]; then
+  cp "$REC_MP4" "$COPYR_E2E_DUMP_MP4"
+fi
+sleep 0.25
+READ_VID="$(run_cli read 0)"
+COUNT_AFTER_VID="$(run_cli list --limit 200 | grep -cE '^ *[0-9]+' || true)"
+[[ "$READ_VID" =~ ^video/mp4\ ([0-9]+)x([0-9]+)\ .*"$REC_MP4" ]] || { echo "FAIL: video not at index 0 ($READ_VID)"; exit 1; }
+[[ "${BASH_REMATCH[1]}" -ge 640 && "${BASH_REMATCH[1]}" -le 1920 && "${BASH_REMATCH[2]}" -ge 400 && "${BASH_REMATCH[2]}" -le 1280 ]] || {
+  echo "FAIL: expected cropped region dims, got ${BASH_REMATCH[1]}x${BASH_REMATCH[2]} ($READ_VID)"
+  exit 1
+}
+[[ $((COUNT_BEFORE_VID + 1)) -eq "$COUNT_AFTER_VID" ]] || { echo "FAIL: video echo double-entry ($COUNT_BEFORE_VID -> $COUNT_AFTER_VID)"; exit 1; }
+URI_CLIP="$(wl-paste --type text/uri-list 2>/dev/null | tr -d '\r\n')"
+[[ "$URI_CLIP" == "file://$REC_MP4" ]] || { echo "FAIL: unexpected text/uri-list clipboard ($URI_CLIP)"; exit 1; }
+
+# Cancel flow must leave no output file and no extra history item
+CANCEL_MP4="$TMP/e2e-cancelled.mp4"
+run_cli record --full --fps 20 --output "$CANCEL_MP4" >/dev/null
+sleep 0.4
+run_cli record cancel >/dev/null
+[[ ! -e "$CANCEL_MP4" ]] || { echo "FAIL: cancelled MP4 should not exist"; exit 1; }
+[[ "$(run_cli record status)" == "idle" ]] || { echo "FAIL: expected idle after cancel"; exit 1; }
+COUNT_AFTER_CANCEL="$(run_cli list --limit 200 | grep -cE '^ *[0-9]+' || true)"
+[[ "$COUNT_AFTER_CANCEL" == "$COUNT_AFTER_VID" ]] || { echo "FAIL: cancel polluted history"; exit 1; }
+echo "  PASS 3f: MP4 recording + avdec_h264 decode + text/uri-list + zero echo + cancel verified ($REC_STOP_OUT)"
+
+# 3g: Restart persistence check (SQLite WAL + PNG blobs + video items & poster thumbs survive restart)
 LIST_BEFORE_RESTART="$(run_cli list --limit 20)"
 stop_daemon
 start_daemon
@@ -186,7 +241,7 @@ LIST_AFTER_RESTART="$(run_cli list --limit 20)"
   exit 1
 }
 stop_daemon
-echo "  PASS 3f: restart persistence verified (text + grim PNG + full screenshot intact)"
+echo "  PASS 3g: restart persistence verified (text + grim PNG + full screenshot + MP4 video intact)"
 
 echo ""
 echo "=== [4/4] Verifying Wayfire config hot-sync & headless regression gate ==="

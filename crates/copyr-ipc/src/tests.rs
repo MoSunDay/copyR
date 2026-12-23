@@ -214,3 +214,97 @@ fn unix_socket_server_client_roundtrip_latency_permissions_and_single_instance()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parses_and_roundtrips_record_cli_and_video_ipc_messages() {
+    assert_eq!(
+        parse_cli_args(&s(&[
+            "record",
+            "--full",
+            "--fps",
+            "25",
+            "--max-secs",
+            "120",
+            "--output",
+            "/tmp/demo.mp4",
+            "--no-cursor",
+            "--autostart"
+        ]))
+        .expect("record full"),
+        CliAction::SendRequest {
+            request: IpcRequest::Record {
+                full_screen: true,
+                region: None,
+                fps: Some(25),
+                max_secs: Some(120),
+                output_path: Some(String::from("/tmp/demo.mp4")),
+                include_cursor: Some(false),
+            },
+            autostart: true,
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&s(&["record", "-g", "100,80 640x480"])).expect("record region"),
+        CliAction::SendRequest {
+            request: IpcRequest::Record {
+                full_screen: false,
+                region: Some(String::from("100,80 640x480")),
+                fps: None,
+                max_secs: None,
+                output_path: None,
+                include_cursor: None,
+            },
+            autostart: false,
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&s(&["record", "stop"])).expect("stop"),
+        CliAction::SendRequest {
+            request: IpcRequest::RecordStop,
+            autostart: false,
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&s(&["record", "cancel"])).expect("cancel"),
+        CliAction::SendRequest {
+            request: IpcRequest::RecordCancel,
+            autostart: false,
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&s(&["record", "status"])).expect("status"),
+        CliAction::SendRequest {
+            request: IpcRequest::RecordStatus,
+            autostart: false,
+        }
+    );
+    assert!(parse_cli_args(&s(&["record", "badsub"])).is_err());
+    assert!(parse_cli_args(&s(&["record", "--fps", "abc"])).is_err());
+    assert!(parse_cli_args(&s(&["record", "--max-secs", "xyz"])).is_err());
+
+    let resp = IpcResponse::ItemVideo {
+        width: 1280,
+        height: 720,
+        duration_ms: 4200,
+        fps: 30,
+        frame_count: 126,
+        byte_len: 512_000,
+        content_hash: String::from("abcdef"),
+        file_path: String::from("/home/m/Videos/clip.mp4"),
+    };
+    let line = encode_ndjson_line(&resp).expect("encode");
+    let decoded: IpcResponse = decode_ndjson_line(&line).expect("decode");
+    assert_eq!(decoded, resp);
+
+    let st = IpcResponse::RecordStatus {
+        active: true,
+        width: 1280,
+        height: 720,
+        elapsed_ms: 1500,
+        frame_count: 45,
+        output_path: Some(String::from("/home/m/Videos/live.mp4")),
+    };
+    let st_line = encode_ndjson_line(&st).expect("encode status");
+    assert_eq!(decode_ndjson_line::<IpcResponse>(&st_line).unwrap(), st);
+    assert!(cli_help_text().contains("record"));
+}

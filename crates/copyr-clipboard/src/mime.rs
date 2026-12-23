@@ -31,6 +31,10 @@ pub enum ClipboardPayload {
         height: u32,
         content_hash: String,
     },
+    FileUri {
+        path: String,
+        content_hash: String,
+    },
 }
 
 /// High-level events emitted by the Wayland clipboard monitor.
@@ -109,6 +113,31 @@ pub fn make_image_payload(png_bytes: Vec<u8>, width: u32, height: u32) -> Clipbo
         height,
         content_hash,
     }
+}
+
+/// Construct a [`ClipboardPayload::FileUri`] for copying a local media file (e.g. `.mp4`).
+pub fn make_file_uri_payload(path: String, content_hash: String) -> ClipboardPayload {
+    ClipboardPayload::FileUri { path, content_hash }
+}
+
+/// Encode a local filesystem path as an RFC 3986 `file://` URI (percent-encoding spaces/UTF-8).
+pub fn path_to_file_uri(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::from("file://");
+    if !path.starts_with('/') {
+        out.push('/');
+    }
+    for &b in path.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Return true if an offer was published by copyR itself.
@@ -254,6 +283,15 @@ pub fn advertised_mimes_for_payload(payload: &ClipboardPayload) -> Vec<&'static 
         ClipboardPayload::ImagePng { .. } => {
             vec!["image/png", "image/bmp", "image/jpeg", INTERNAL_MARKER_MIME]
         }
+        ClipboardPayload::FileUri { .. } => vec![
+            "text/uri-list",
+            "x-special/gnome-copied-files",
+            "text/plain;charset=utf-8",
+            "text/plain; charset=utf-8",
+            "UTF8_STRING",
+            "text/plain",
+            INTERNAL_MARKER_MIME,
+        ],
     }
 }
 
@@ -265,6 +303,7 @@ pub fn payload_bytes_for_mime<'a>(payload: &'a ClipboardPayload, mime: &str) -> 
     match payload {
         ClipboardPayload::Text { text, .. } => text.as_bytes(),
         ClipboardPayload::ImagePng { png_bytes, .. } => png_bytes.as_slice(),
+        ClipboardPayload::FileUri { path, .. } => path.as_bytes(),
     }
 }
 
@@ -276,6 +315,13 @@ pub fn encode_payload_for_mime(payload: &ClipboardPayload, mime: &str) -> Vec<u8
     }
     match payload {
         ClipboardPayload::Text { text, .. } => text.as_bytes().to_vec(),
+        ClipboardPayload::FileUri { path, .. } => match mime {
+            "text/uri-list" => format!("{}\r\n", path_to_file_uri(path)).into_bytes(),
+            "x-special/gnome-copied-files" => {
+                format!("copy\n{}", path_to_file_uri(path)).into_bytes()
+            }
+            _ => path.as_bytes().to_vec(),
+        },
         ClipboardPayload::ImagePng { png_bytes, .. } => {
             let target_fmt = match mime {
                 "image/bmp" | "image/x-bmp" => Some(ImageFormat::Bmp),

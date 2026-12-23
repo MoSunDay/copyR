@@ -20,6 +20,8 @@ pub enum ItemSource {
     Clipboard,
     /// Captured directly by copyR screenshot workflow.
     Screenshot,
+    /// Recorded directly by copyR screen video capture workflow.
+    VideoCapture,
     /// Created or edited manually inside copyR.
     Manual,
 }
@@ -33,7 +35,20 @@ pub struct ImageMeta {
     pub mime: String,
 }
 
-/// Payload descriptor for a clipboard item (text inline, image by content hash).
+/// Metadata describing a recorded MP4 video clip stored on disk and indexed in history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoMeta {
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub frame_count: u32,
+    pub fps: u32,
+    pub byte_len: u64,
+    pub mime: String,
+    pub file_path: String,
+}
+
+/// Payload descriptor for a clipboard item (text inline, image/video by content hash).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemContent {
@@ -45,6 +60,9 @@ pub enum ItemContent {
     },
     Image {
         meta: ImageMeta,
+    },
+    Video {
+        meta: VideoMeta,
     },
 }
 
@@ -70,6 +88,11 @@ pub enum ClipboardDraft {
     Image {
         content_hash: String,
         meta: ImageMeta,
+        source: ItemSource,
+    },
+    Video {
+        content_hash: String,
+        meta: VideoMeta,
         source: ItemSource,
     },
 }
@@ -120,6 +143,24 @@ pub fn hash_text(text: &str) -> String {
 /// Compute a lowercase hex SHA-256 fingerprint for PNG image bytes (domain-separated).
 pub fn hash_image_png(png_bytes: &[u8]) -> String {
     hash_with_domain(b"copyr:image/png:v1:", png_bytes)
+}
+
+/// Compute a lowercase hex SHA-256 fingerprint for MP4 video bytes (domain-separated).
+pub fn hash_video_mp4(mp4_bytes: &[u8]) -> String {
+    hash_with_domain(b"copyr:video/mp4:v1:", mp4_bytes)
+}
+
+/// Build a video [`ClipboardDraft`] directly from a content hash and [`VideoMeta`].
+pub fn video_draft_from_mp4(
+    content_hash: impl Into<String>,
+    meta: VideoMeta,
+    source: ItemSource,
+) -> ClipboardDraft {
+    ClipboardDraft::Video {
+        content_hash: content_hash.into(),
+        meta,
+        source,
+    }
 }
 
 /// Build an image [`ClipboardDraft`] directly from raw PNG bytes and dimensions.

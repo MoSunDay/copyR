@@ -1,6 +1,5 @@
 //! Pure-Rust SNI (`org.kde.StatusNotifierItem`) + `com.canonical.dbusmenu` tray service (`zbus`).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -8,16 +7,14 @@ use std::thread::{self, JoinHandle};
 use thiserror::Error;
 use zbus::blocking::Connection;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Structure, Value};
+use zbus::zvariant::OwnedObjectPath;
 
-use crate::sni_icon::{
-    build_sni_icon_pixmaps, build_tray_menu_entries, tray_action_for_menu_id, TrayAction,
-};
+use crate::sni_dbusmenu::{DbusMenuInterface, SharedTrayState};
+use crate::sni_icon::{build_sni_icon_pixmaps_with_recording, TrayAction};
 use crate::sni_watcher::start_watcher_re_registrator;
 
 type SniPixmap = (i32, i32, Vec<u8>);
 type SniToolTip = (String, Vec<SniPixmap>, String, String);
-type DbusMenuItem = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 
 /// Errors raised when registering the SNI tray service on the user session D-Bus.
 #[derive(Debug, Error)]
@@ -30,6 +27,7 @@ pub enum SniTrayError {
 
 enum SniControl {
     UpdateStoring(bool),
+    UpdateRecording(bool),
     Shutdown,
 }
 
@@ -40,18 +38,7 @@ pub struct SniTrayHandle {
     join: Option<JoinHandle<()>>,
 }
 
-/// Shared atomic tray state read by D-Bus protocol handlers.
-struct SharedTrayState {
-    storing_enabled: AtomicBool,
-    menu_revision: AtomicU32,
-    tx: mpsc::Sender<TrayAction>,
-}
-
 struct SniInterface {
-    shared: Arc<SharedTrayState>,
-}
-
-struct DbusMenuInterface {
     shared: Arc<SharedTrayState>,
 }
 
@@ -94,7 +81,9 @@ impl SniInterface {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<SniPixmap> {
-        build_sni_icon_pixmaps(self.shared.storing_enabled.load(Ordering::Relaxed))
+        let storing = self.shared.storing_enabled.load(Ordering::Relaxed);
+        let recording = self.shared.recording_active.load(Ordering::Relaxed);
+        build_sni_icon_pixmaps_with_recording(storing, recording)
     }
 
     #[zbus(property)]
@@ -110,7 +99,10 @@ impl SniInterface {
     #[zbus(property)]
     fn tool_tip(&self) -> SniToolTip {
         let active = self.shared.storing_enabled.load(Ordering::Relaxed);
-        let subtitle = if active {
+        let recording = self.shared.recording_active.load(Ordering::Relaxed);
+        let subtitle = if recording {
+            "正在录屏生成 MP4（右键停止或按 Ctrl+Alt+R）"
+        } else if active {
             "监听剪贴板中（左键切换主窗口，右键菜单）"
         } else {
             "已暂停剪贴板监控（右键或 Ctrl+Shift+X 恢复）"
@@ -147,122 +139,6 @@ impl SniInterface {
     async fn new_status(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
 }
 
-#[zbus::interface(name = "com.canonical.dbusmenu")]
-impl DbusMenuInterface {
-    #[zbus(property)]
-    fn version(&self) -> u32 {
-        3
-    }
-
-    #[zbus(property)]
-    fn status(&self) -> &'static str {
-        "normal"
-    }
-
-    #[zbus(property)]
-    fn text_direction(&self) -> &'static str {
-        "ltr"
-    }
-
-    fn get_layout(
-        &self,
-        parent_id: i32,
-        _recursion_depth: i32,
-        _property_names: Vec<String>,
-    ) -> (u32, DbusMenuItem) {
-        let rev = self.shared.menu_revision.load(Ordering::Relaxed);
-        let active = self.shared.storing_enabled.load(Ordering::Relaxed);
-        (rev, build_dbusmenu_root(parent_id, active))
-    }
-
-    fn get_group_properties(
-        &self,
-        ids: Vec<i32>,
-        _property_names: Vec<String>,
-    ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
-        let active = self.shared.storing_enabled.load(Ordering::Relaxed);
-        let entries = build_tray_menu_entries(active);
-        entries
-            .into_iter()
-            .filter(|e| ids.is_empty() || ids.contains(&e.id))
-            .map(|e| (e.id, entry_props(&e.label, e.is_separator)))
-            .collect()
-    }
-
-    fn get_property(&self, id: i32, name: String) -> OwnedValue {
-        let active = self.shared.storing_enabled.load(Ordering::Relaxed);
-        let entry = build_tray_menu_entries(active)
-            .into_iter()
-            .find(|e| e.id == id);
-        let Some(entry) = entry else {
-            return OwnedValue::from(zbus::zvariant::Str::from(""));
-        };
-        entry_props(&entry.label, entry.is_separator)
-            .remove(&name)
-            .unwrap_or_else(|| OwnedValue::from(zbus::zvariant::Str::from("")))
-    }
-
-    fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
-        if event_id == "clicked" {
-            if let Some(action) = tray_action_for_menu_id(id) {
-                let _ = self.shared.tx.send(action);
-            }
-        }
-    }
-
-    fn about_to_show(&self, _id: i32) -> bool {
-        false
-    }
-
-    #[zbus(signal)]
-    async fn layout_updated(
-        emitter: &SignalEmitter<'_>,
-        revision: u32,
-        parent: i32,
-    ) -> zbus::Result<()>;
-}
-
-fn entry_props(label: &str, is_separator: bool) -> HashMap<String, OwnedValue> {
-    let mut props = HashMap::new();
-    if is_separator {
-        props.insert(
-            String::from("type"),
-            OwnedValue::from(zbus::zvariant::Str::from("separator")),
-        );
-    } else {
-        props.insert(
-            String::from("label"),
-            OwnedValue::from(zbus::zvariant::Str::from(label.to_string())),
-        );
-        props.insert(String::from("enabled"), OwnedValue::from(true));
-        props.insert(String::from("visible"), OwnedValue::from(true));
-    }
-    props
-}
-
-fn build_dbusmenu_root(parent_id: i32, storing_enabled: bool) -> DbusMenuItem {
-    if parent_id != 0 {
-        return (parent_id, HashMap::new(), Vec::new());
-    }
-    let mut root_props = HashMap::new();
-    root_props.insert(
-        String::from("children-display"),
-        OwnedValue::from(zbus::zvariant::Str::from("submenu")),
-    );
-    let children = build_tray_menu_entries(storing_enabled)
-        .into_iter()
-        .map(|entry| {
-            let props = entry_props(&entry.label, entry.is_separator);
-            let empty_children: Vec<Value<'_>> = Vec::new();
-            let tup = Structure::from((entry.id, props, empty_children));
-            Value::from(tup)
-                .try_to_owned()
-                .expect("dbusmenu child struct")
-        })
-        .collect();
-    (0, root_props, children)
-}
-
 /// Spawn the SNI + DBusMenu tray service on a background thread and register it with
 /// `org.kde.StatusNotifierWatcher` (`m0-panel` / XFCE / KDE).
 pub fn spawn_sni_tray(
@@ -274,6 +150,7 @@ pub fn spawn_sni_tray(
     let bus_name = format!("org.kde.StatusNotifierItem-{}-{seq}", std::process::id());
     let shared = Arc::new(SharedTrayState {
         storing_enabled: AtomicBool::new(storing_enabled),
+        recording_active: AtomicBool::new(false),
         menu_revision: AtomicU32::new(1),
         tx,
     });
@@ -315,6 +192,13 @@ pub fn update_sni_storing_state(handle: &SniTrayHandle, storing_enabled: bool) {
     let _ = handle
         .ctrl_tx
         .send(SniControl::UpdateStoring(storing_enabled));
+}
+
+/// Update the tray icon & menu label immediately when video recording starts or finishes.
+pub fn update_sni_recording_state(handle: &SniTrayHandle, recording_active: bool) {
+    let _ = handle
+        .ctrl_tx
+        .send(SniControl::UpdateRecording(recording_active));
 }
 
 /// Stop the background SNI tray thread and release its D-Bus name cleanly.
@@ -364,6 +248,11 @@ fn run_sni_thread(
         match cmd {
             SniControl::UpdateStoring(enabled) => {
                 shared.storing_enabled.store(enabled, Ordering::Relaxed);
+                let rev = shared.menu_revision.fetch_add(1, Ordering::Relaxed) + 1;
+                emit_tray_refresh_signals(&conn, rev);
+            }
+            SniControl::UpdateRecording(recording) => {
+                shared.recording_active.store(recording, Ordering::Relaxed);
                 let rev = shared.menu_revision.fetch_add(1, Ordering::Relaxed) + 1;
                 emit_tray_refresh_signals(&conn, rev);
             }

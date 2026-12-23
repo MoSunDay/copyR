@@ -10,6 +10,8 @@ pub enum TrayAction {
     ToggleMainWindow,
     ShowQuickMenu,
     Screenshot,
+    RecordVideo,
+    CancelRecording,
     ToggleStoring,
     OpenPreferences,
     Exit,
@@ -24,9 +26,12 @@ pub struct TrayMenuEntry {
     pub action: Option<TrayAction>,
 }
 
-/// Build the minimalist CopyR tray right-click menu catalog for the given monitoring state.
-pub fn build_tray_menu_entries(storing_enabled: bool) -> Vec<TrayMenuEntry> {
-    vec![
+/// Build the minimalist CopyR tray right-click menu catalog for the given monitoring/recording state.
+pub fn build_tray_menu_entries(
+    storing_enabled: bool,
+    recording_active: bool,
+) -> Vec<TrayMenuEntry> {
+    let mut entries = vec![
         TrayMenuEntry {
             id: 1,
             label: String::from("显示 / 隐藏主窗口"),
@@ -39,6 +44,26 @@ pub fn build_tray_menu_entries(storing_enabled: bool) -> Vec<TrayMenuEntry> {
             is_separator: false,
             action: Some(TrayAction::Screenshot),
         },
+        TrayMenuEntry {
+            id: 6,
+            label: String::from(if recording_active {
+                "停止录屏 (MP4)"
+            } else {
+                "区域录屏 (MP4)"
+            }),
+            is_separator: false,
+            action: Some(TrayAction::RecordVideo),
+        },
+    ];
+    if recording_active {
+        entries.push(TrayMenuEntry {
+            id: 7,
+            label: String::from("取消录屏"),
+            is_separator: false,
+            action: Some(TrayAction::CancelRecording),
+        });
+    }
+    entries.extend([
         TrayMenuEntry {
             id: 3,
             label: String::from(if storing_enabled {
@@ -67,7 +92,8 @@ pub fn build_tray_menu_entries(storing_enabled: bool) -> Vec<TrayMenuEntry> {
             is_separator: false,
             action: Some(TrayAction::Exit),
         },
-    ]
+    ]);
+    entries
 }
 
 /// Resolve a DBusMenu item ID click into a [`TrayAction`].
@@ -78,20 +104,39 @@ pub fn tray_action_for_menu_id(id: i32) -> Option<TrayAction> {
         3 => Some(TrayAction::ToggleStoring),
         4 => Some(TrayAction::OpenPreferences),
         5 => Some(TrayAction::Exit),
+        6 => Some(TrayAction::RecordVideo),
+        7 => Some(TrayAction::CancelRecording),
         _ => None,
     }
 }
 
 /// Render crisp SNI `IconPixmap` set (`22x22` and `32x32`, big-endian `ARGB32` per SNI spec).
 pub fn build_sni_icon_pixmaps(storing_enabled: bool) -> Vec<(i32, i32, Vec<u8>)> {
+    build_sni_icon_pixmaps_with_recording(storing_enabled, false)
+}
+
+/// Render crisp SNI `IconPixmap` set with live recording REC indicator badge support.
+pub fn build_sni_icon_pixmaps_with_recording(
+    storing_enabled: bool,
+    recording_active: bool,
+) -> Vec<(i32, i32, Vec<u8>)> {
     vec![
-        render_clipboard_icon_argb32(22, storing_enabled),
-        render_clipboard_icon_argb32(32, storing_enabled),
+        render_clipboard_icon_argb32_with_state(22, storing_enabled, recording_active),
+        render_clipboard_icon_argb32_with_state(32, storing_enabled, recording_active),
     ]
 }
 
 /// Render a single square clipboard silhouette icon in network-byte-order `ARGB32` (`[A, R, G, B]`).
 pub fn render_clipboard_icon_argb32(size: u32, storing_enabled: bool) -> (i32, i32, Vec<u8>) {
+    render_clipboard_icon_argb32_with_state(size, storing_enabled, false)
+}
+
+/// Render a single square clipboard silhouette icon with optional crimson recording dot badge.
+pub fn render_clipboard_icon_argb32_with_state(
+    size: u32,
+    storing_enabled: bool,
+    recording_active: bool,
+) -> (i32, i32, Vec<u8>) {
     let s = size.max(16);
     let scale = (s as f32) / 24.0;
     let mut pixmap = Pixmap::new(s, s).expect("tray icon pixmap");
@@ -163,8 +208,34 @@ pub fn render_clipboard_icon_argb32(size: u32, storing_enabled: bool) -> (i32, i
         scale,
     );
 
-    // Status corner badge: green active dot vs red paused indicator
-    if storing_enabled {
+    // Status corner badge: crimson REC dot when recording, green active dot, or red paused badge
+    if recording_active {
+        fill_rounded_rect(
+            &mut pixmap,
+            UiRect {
+                x: 13.0,
+                y: 13.0,
+                w: 9.0,
+                h: 9.0,
+            },
+            4.5,
+            rgba(239, 68, 68, 255),
+            scale,
+        );
+        stroke_rounded_rect(
+            &mut pixmap,
+            UiRect {
+                x: 13.0,
+                y: 13.0,
+                w: 9.0,
+                h: 9.0,
+            },
+            4.5,
+            1.2,
+            rgba(255, 255, 255, 255),
+            scale,
+        );
+    } else if storing_enabled {
         fill_rounded_rect(
             &mut pixmap,
             UiRect {

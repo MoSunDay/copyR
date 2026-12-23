@@ -327,3 +327,41 @@ fn filter_and_indexing_support_text_images_screenshots_and_row_index() {
     let hydrated = from_items(s.items.clone());
     assert_eq!(hydrated.next_id, 3);
 }
+
+#[test]
+fn video_items_dedup_search_and_protect_thumbs() {
+    let policy = default_history_policy();
+    let hash = hash_video_mp4(b"fake-mp4-bytes-1");
+    let meta = VideoMeta {
+        width: 1280,
+        height: 720,
+        duration_ms: 4_500,
+        frame_count: 135,
+        fps: 30,
+        byte_len: 524_288,
+        mime: String::from("video/mp4"),
+        file_path: String::from("/home/m/Videos/clip-demo.mp4"),
+    };
+    let s = push_item(
+        &empty_history(),
+        video_draft_from_mp4(hash.clone(), meta.clone(), ItemSource::VideoCapture),
+        &policy,
+        100,
+    )
+    .state;
+    assert_eq!(s.items.len(), 1);
+    assert_eq!(referenced_image_hashes(&s).len(), 0);
+    assert!(referenced_thumb_hashes(&s).contains(&hash));
+
+    assert_eq!(filter_items(&s, "mp4 1280x720", true).len(), 1);
+    assert_eq!(filter_items(&s, "录屏 clip-demo", true).len(), 1);
+
+    let dup = push_item(
+        &s,
+        video_draft_from_mp4(hash, meta, ItemSource::VideoCapture),
+        &policy,
+        200,
+    );
+    assert_eq!(dup.state.items.len(), 1);
+    assert!(matches!(dup.effect, PushEffect::MovedToTop { id: 1 }));
+}

@@ -3,12 +3,13 @@
 use std::fs;
 
 use copyr_core::{
-    from_items, make_text_preview, referenced_image_hashes, text_metrics, ClipboardItem,
-    HistoryState, ImageMeta, ItemContent, ItemSource, DEFAULT_PREVIEW_CHARS, DEFAULT_PREVIEW_LINES,
+    from_items, make_text_preview, referenced_image_hashes, referenced_thumb_hashes, text_metrics,
+    ClipboardItem, HistoryState, ImageMeta, ItemContent, ItemSource, VideoMeta,
+    DEFAULT_PREVIEW_CHARS, DEFAULT_PREVIEW_LINES,
 };
 use rusqlite::{params, Connection};
 
-use crate::blob::gc_orphan_blobs;
+use crate::blob::gc_orphan_blobs_and_thumbs;
 use crate::paths::{dir_usage, ensure_store_dirs, GcReport, StoreError, StorePaths, StoreUsage};
 
 const SCHEMA_V1: &str = "
@@ -27,6 +28,10 @@ CREATE TABLE IF NOT EXISTS history_items (
     img_height    INTEGER,
     img_byte_len  INTEGER,
     img_mime      TEXT,
+    video_duration_ms INTEGER,
+    video_fps         INTEGER,
+    video_frames      INTEGER,
+    video_path        TEXT,
     pinned        INTEGER NOT NULL DEFAULT 0,
     source        TEXT    NOT NULL,
     created_at_ms INTEGER NOT NULL,
@@ -48,7 +53,30 @@ pub fn open_db(paths: &StorePaths) -> Result<Connection, StoreError> {
          PRAGMA busy_timeout = 3000;",
     )?;
     conn.execute_batch(SCHEMA_V1)?;
+    ensure_video_columns(&conn)?;
     Ok(conn)
+}
+
+fn ensure_video_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(history_items)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let migrations = [
+        ("video_duration_ms", "INTEGER"),
+        ("video_fps", "INTEGER"),
+        ("video_frames", "INTEGER"),
+        ("video_path", "TEXT"),
+    ];
+    for (name, ty) in migrations {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(
+                &format!("ALTER TABLE history_items ADD COLUMN {name} {ty}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Load the full clipboard history snapshot ordered by `position ASC`.
@@ -56,7 +84,8 @@ pub fn load_history(paths: &StorePaths) -> Result<HistoryState, StoreError> {
     let conn = open_db(paths)?;
     let mut stmt = conn.prepare(
         "SELECT id, content_hash, kind, text_body, img_width, img_height,
-                img_byte_len, img_mime, pinned, source, created_at_ms, updated_at_ms
+                img_byte_len, img_mime, video_duration_ms, video_fps, video_frames, video_path,
+                pinned, source, created_at_ms, updated_at_ms
          FROM history_items
          ORDER BY position ASC",
     )?;
@@ -71,10 +100,14 @@ pub fn load_history(paths: &StorePaths) -> Result<HistoryState, StoreError> {
             img_height: row.get::<_, Option<i64>>(5)?,
             img_byte_len: row.get::<_, Option<i64>>(6)?,
             img_mime: row.get::<_, Option<String>>(7)?,
-            pinned: row.get::<_, i64>(8)?,
-            source: row.get::<_, String>(9)?,
-            created_at_ms: row.get::<_, i64>(10)?,
-            updated_at_ms: row.get::<_, i64>(11)?,
+            video_duration_ms: row.get::<_, Option<i64>>(8)?,
+            video_fps: row.get::<_, Option<i64>>(9)?,
+            video_frames: row.get::<_, Option<i64>>(10)?,
+            video_path: row.get::<_, Option<String>>(11)?,
+            pinned: row.get::<_, i64>(12)?,
+            source: row.get::<_, String>(13)?,
+            created_at_ms: row.get::<_, i64>(14)?,
+            updated_at_ms: row.get::<_, i64>(15)?,
         })
     })?;
 
@@ -96,34 +129,65 @@ pub fn save_history(paths: &StorePaths, state: &HistoryState) -> Result<(), Stor
             "INSERT INTO history_items (
                 id, position, content_hash, kind, text_body,
                 img_width, img_height, img_byte_len, img_mime,
+                video_duration_ms, video_fps, video_frames, video_path,
                 pinned, source, created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
 
         for (pos, item) in state.items.iter().enumerate() {
-            let (kind, text_body, img_w, img_h, img_len, img_mime) = match &item.content {
-                ItemContent::Text { body, .. } => {
-                    ("text", Some(body.as_str()), None, None, None, None)
-                }
-                ItemContent::Image { meta } => (
-                    "image",
-                    None,
-                    Some(i64::from(meta.width)),
-                    Some(i64::from(meta.height)),
-                    Some(meta.byte_len as i64),
-                    Some(meta.mime.as_str()),
-                ),
-            };
+            let (kind, text_body, w, h, len, mime, v_dur, v_fps, v_frames, v_path) =
+                match &item.content {
+                    ItemContent::Text { body, .. } => (
+                        "text",
+                        Some(body.as_str()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    ItemContent::Image { meta } => (
+                        "image",
+                        None,
+                        Some(i64::from(meta.width)),
+                        Some(i64::from(meta.height)),
+                        Some(meta.byte_len as i64),
+                        Some(meta.mime.as_str()),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    ItemContent::Video { meta } => (
+                        "video",
+                        None,
+                        Some(i64::from(meta.width)),
+                        Some(i64::from(meta.height)),
+                        Some(meta.byte_len as i64),
+                        Some(meta.mime.as_str()),
+                        Some(meta.duration_ms as i64),
+                        Some(i64::from(meta.fps)),
+                        Some(i64::from(meta.frame_count)),
+                        Some(meta.file_path.as_str()),
+                    ),
+                };
             stmt.execute(params![
                 item.id as i64,
                 pos as i64,
                 &item.content_hash,
                 kind,
                 text_body,
-                img_w,
-                img_h,
-                img_len,
-                img_mime,
+                w,
+                h,
+                len,
+                mime,
+                v_dur,
+                v_fps,
+                v_frames,
+                v_path,
                 i64::from(item.pinned),
                 encode_source(item.source),
                 item.created_at_ms as i64,
@@ -142,8 +206,9 @@ pub fn save_history_and_gc(
     state: &HistoryState,
 ) -> Result<GcReport, StoreError> {
     save_history(paths, state)?;
-    let live_hashes = referenced_image_hashes(state);
-    gc_orphan_blobs(paths, &live_hashes)
+    let live_blobs = referenced_image_hashes(state);
+    let live_thumbs = referenced_thumb_hashes(state);
+    gc_orphan_blobs_and_thumbs(paths, &live_blobs, &live_thumbs)
 }
 
 /// Inspect disk usage of SQLite DB (including WAL/SHM) and PNG blob/thumb directories.
@@ -179,6 +244,10 @@ struct RawRow {
     img_height: Option<i64>,
     img_byte_len: Option<i64>,
     img_mime: Option<String>,
+    video_duration_ms: Option<i64>,
+    video_fps: Option<i64>,
+    video_frames: Option<i64>,
+    video_path: Option<String>,
     pinned: i64,
     source: String,
     created_at_ms: i64,
@@ -229,6 +298,51 @@ fn decode_row(raw: RawRow) -> Result<ClipboardItem, StoreError> {
                 },
             }
         }
+        "video" => {
+            let width = raw
+                .img_width
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    StoreError::CorruptRow(format!("id={} invalid video width", raw.id))
+                })?;
+            let height = raw
+                .img_height
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    StoreError::CorruptRow(format!("id={} invalid video height", raw.id))
+                })?;
+            let byte_len = raw
+                .img_byte_len
+                .and_then(|v| u64::try_from(v).ok())
+                .ok_or_else(|| {
+                    StoreError::CorruptRow(format!("id={} invalid video byte_len", raw.id))
+                })?;
+            let duration_ms = raw.video_duration_ms.unwrap_or(0).max(0) as u64;
+            let fps = raw
+                .video_fps
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(30);
+            let frame_count = raw
+                .video_frames
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let file_path = raw.video_path.ok_or_else(|| {
+                StoreError::CorruptRow(format!("id={} missing video_path", raw.id))
+            })?;
+            let mime = raw.img_mime.unwrap_or_else(|| String::from("video/mp4"));
+            ItemContent::Video {
+                meta: VideoMeta {
+                    width,
+                    height,
+                    duration_ms,
+                    frame_count,
+                    fps,
+                    byte_len,
+                    mime,
+                    file_path,
+                },
+            }
+        }
         other => {
             return Err(StoreError::CorruptRow(format!(
                 "id={} unknown kind '{other}'",
@@ -253,6 +367,7 @@ fn encode_source(source: ItemSource) -> &'static str {
     match source {
         ItemSource::Clipboard => "clipboard",
         ItemSource::Screenshot => "screenshot",
+        ItemSource::VideoCapture => "video_capture",
         ItemSource::Manual => "manual",
     }
 }
@@ -260,6 +375,7 @@ fn encode_source(source: ItemSource) -> &'static str {
 fn decode_source(raw: &str) -> ItemSource {
     match raw {
         "screenshot" => ItemSource::Screenshot,
+        "video_capture" => ItemSource::VideoCapture,
         "manual" => ItemSource::Manual,
         _ => ItemSource::Clipboard,
     }

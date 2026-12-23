@@ -26,6 +26,7 @@ pub struct MainViewState {
     pub multi_selected_ids: Vec<u64>,
     pub scroll_y: f32,
     pub storing_enabled: bool,
+    pub recording_active: bool,
     pub show_preview: bool,
     pub preview_zoom: PreviewZoomMode,
     pub preview_scroll_y: f32,
@@ -67,6 +68,7 @@ pub enum MainEvent {
     ClearSearch,
     ScrollBy(f32),
     ToolbarScreenshot,
+    ToolbarRecord,
     ToolbarToggleStoring,
     ToolbarNewItem,
     ToolbarPreferences,
@@ -75,6 +77,7 @@ pub enum MainEvent {
     TogglePreviewZoom,
     ScrollPreview(f32),
     SaveSelectedImagePng,
+    OpenSelectedVideo,
     CopyCurrentItem,
     EditCurrentItem,
     OpenClipboardModal(ClipboardSnapshotView),
@@ -99,6 +102,7 @@ pub enum MainCommand {
     CreateTextItem { text: String },
     SaveEditItem { id: u64, text: String },
     SaveImageAsPng(u64),
+    OpenVideoFile(u64),
     MoveItemUp(u64),
     MoveItemDown(u64),
     MoveItemToTop(u64),
@@ -109,6 +113,7 @@ pub enum MainCommand {
     ShowClipboardContent,
     OpenItemContextMenu { item_id: u64, x: f32, y: f32 },
     TriggerScreenshot,
+    ToggleVideoRecord,
     OpenPreferences,
     HideWindow,
     ExitApp,
@@ -124,6 +129,7 @@ pub fn init_main_view_state(cfg: &CopyrConfig) -> MainViewState {
         multi_selected_ids: Vec::new(),
         scroll_y: 0.0,
         storing_enabled: cfg.history.store_enabled,
+        recording_active: false,
         show_preview: false,
         preview_zoom: PreviewZoomMode::Fit,
         preview_scroll_y: 0.0,
@@ -175,7 +181,7 @@ pub const ROW_GAP: f32 = 6.0;
 pub fn row_height_for_item(item: &ClipboardItem) -> f32 {
     match item.content {
         ItemContent::Text { .. } => 64.0,
-        ItemContent::Image { .. } => 86.0,
+        ItemContent::Image { .. } | ItemContent::Video { .. } => 86.0,
     }
 }
 

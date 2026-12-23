@@ -99,6 +99,25 @@ pub fn store_image_blob(
     Ok((width, height))
 }
 
+/// Store a video poster frame thumbnail (`thumbs/<content_hash>.png`) without writing a PNG blob.
+pub fn store_video_poster_thumb(
+    paths: &StorePaths,
+    content_hash: &str,
+    poster_png_bytes: &[u8],
+) -> Result<(u32, u32), StoreError> {
+    ensure_store_dirs(paths)?;
+    let preview_path = thumb_path(paths, content_hash)?;
+    let (thumb_bytes, width, height) = generate_thumbnail_png(
+        poster_png_bytes,
+        DEFAULT_THUMB_MAX_WIDTH,
+        DEFAULT_THUMB_MAX_HEIGHT,
+    )?;
+    if !preview_path.exists() {
+        atomic_write_bytes(&preview_path, &thumb_bytes)?;
+    }
+    Ok((width, height))
+}
+
 /// Read the original PNG bytes for an image history item.
 pub fn load_image_bytes(paths: &StorePaths, content_hash: &str) -> Result<Vec<u8>, StoreError> {
     let path = blob_path(paths, content_hash)?;
@@ -122,8 +141,17 @@ pub fn gc_orphan_blobs(
     paths: &StorePaths,
     live_hashes: &BTreeSet<String>,
 ) -> Result<GcReport, StoreError> {
-    let (removed_blobs, freed_blobs) = sweep_dir(&paths.blobs_dir, live_hashes)?;
-    let (removed_thumbs, freed_thumbs) = sweep_dir(&paths.thumbs_dir, live_hashes)?;
+    gc_orphan_blobs_and_thumbs(paths, live_hashes, live_hashes)
+}
+
+/// Remove unreferenced PNG blobs (`live_blob_hashes`) and thumbnails (`live_thumb_hashes`).
+pub fn gc_orphan_blobs_and_thumbs(
+    paths: &StorePaths,
+    live_blob_hashes: &BTreeSet<String>,
+    live_thumb_hashes: &BTreeSet<String>,
+) -> Result<GcReport, StoreError> {
+    let (removed_blobs, freed_blobs) = sweep_dir(&paths.blobs_dir, live_blob_hashes)?;
+    let (removed_thumbs, freed_thumbs) = sweep_dir(&paths.thumbs_dir, live_thumb_hashes)?;
     Ok(GcReport {
         removed_blobs,
         removed_thumbs,

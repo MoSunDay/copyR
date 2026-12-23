@@ -24,6 +24,10 @@ use crate::daemon_state::{
 };
 use crate::popup_host::{spawn_prefs_window, spawn_tray_quick_menu};
 use crate::ui_host::spawn_main_window;
+use crate::video_flow::{
+    cancel_daemon_recording, daemon_recording_status, start_or_toggle_daemon_recording,
+    stop_daemon_recording, RecordRequestParams,
+};
 
 /// Run the single-instance copyR pure Wayland daemon (or raise the existing instance's window).
 pub fn run_daemon() -> Result<()> {
@@ -110,6 +114,15 @@ pub fn run_daemon() -> Result<()> {
                     TrayAction::Screenshot => {
                         let _ = run_daemon_screenshot(&shared_tray, false);
                     }
+                    TrayAction::RecordVideo => {
+                        let _ = start_or_toggle_daemon_recording(
+                            &shared_tray,
+                            RecordRequestParams::default(),
+                        );
+                    }
+                    TrayAction::CancelRecording => {
+                        let _ = cancel_daemon_recording(&shared_tray);
+                    }
                     TrayAction::ToggleStoring => {
                         set_daemon_storing(&shared_tray, None);
                     }
@@ -126,6 +139,7 @@ pub fn run_daemon() -> Result<()> {
 
     let _ = shutdown_rx.recv();
 
+    let _ = cancel_daemon_recording(&shared);
     shutdown_ipc_server(ipc_server);
     if let Ok(mut st) = shared.lock() {
         if let Some(sni) = st.sni_handle.take() {
@@ -166,6 +180,45 @@ pub fn handle_ipc_request(
                 },
             }
         }
+        IpcRequest::Record {
+            full_screen,
+            region,
+            fps,
+            max_secs,
+            output_path,
+            include_cursor,
+        } => {
+            let params = RecordRequestParams {
+                full_screen,
+                region,
+                fps,
+                max_secs,
+                output_path,
+                include_cursor,
+            };
+            match start_or_toggle_daemon_recording(shared, params) {
+                Ok(msg) => IpcResponse::Ok { message: Some(msg) },
+                Err(err) => IpcResponse::Error {
+                    code: String::from("record_failed"),
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::RecordStop => match stop_daemon_recording(shared) {
+            Ok(msg) => IpcResponse::Ok { message: Some(msg) },
+            Err(err) => IpcResponse::Error {
+                code: String::from("record_stop_failed"),
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::RecordCancel => match cancel_daemon_recording(shared) {
+            Ok(msg) => IpcResponse::Ok { message: Some(msg) },
+            Err(err) => IpcResponse::Error {
+                code: String::from("record_cancel_failed"),
+                message: err.to_string(),
+            },
+        },
+        IpcRequest::RecordStatus => daemon_recording_status(shared),
         IpcRequest::CopyNext => step_history_cursor(shared, 1, false),
         IpcRequest::CopyPrevious => step_history_cursor(shared, -1, false),
         IpcRequest::PasteCopyNext => step_history_cursor(shared, 1, true),
@@ -214,6 +267,16 @@ pub fn handle_ipc_request(
                         height: meta.height,
                         byte_len: meta.byte_len,
                         content_hash: item.content_hash.clone(),
+                    },
+                    ItemContent::Video { meta } => IpcResponse::ItemVideo {
+                        width: meta.width,
+                        height: meta.height,
+                        duration_ms: meta.duration_ms,
+                        fps: meta.fps,
+                        frame_count: meta.frame_count,
+                        byte_len: meta.byte_len,
+                        content_hash: item.content_hash.clone(),
+                        file_path: meta.file_path.clone(),
                     },
                 },
                 None => IpcResponse::Error {
@@ -300,6 +363,7 @@ fn paste_current_as_plain(shared: &Arc<Mutex<DaemonState>>) -> IpcResponse {
                 .flatten()
                 .and_then(|p| match p {
                     ClipboardPayload::Text { text, .. } => Some(text),
+                    ClipboardPayload::FileUri { path, .. } => Some(path),
                     ClipboardPayload::ImagePng { .. } => None,
                 })
         })

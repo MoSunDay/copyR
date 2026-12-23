@@ -117,6 +117,7 @@ pub fn reduce_prefs_event(
         }
         PrefsEvent::RequestImportCopyq => (next, Some(PrefsCommand::ImportFromCopyq)),
         PrefsEvent::ApplyImportedConfig { config, summary } => {
+            let config = *config;
             let (app_t, _) = app_table_from_config(&config.shortcuts.app);
             let (glob_t, _) = global_table_from_config(&config.shortcuts.global);
             next.draft_config = config;
@@ -132,7 +133,7 @@ pub fn reduce_prefs_event(
             next.draft_config = saved.clone();
             next.dirty = false;
             next.status_banner = Some((true, String::from("配置已保存并热生效")));
-            (next, Some(PrefsCommand::SaveAndApply(saved)))
+            (next, Some(PrefsCommand::SaveAndApply(Box::new(saved))))
         }
         PrefsEvent::RequestCancel => (next, Some(PrefsCommand::CloseWithoutSaving)),
     }
@@ -239,6 +240,21 @@ fn toggle_bool_option(cfg: &mut CopyrConfig, opt: BoolOption) {
         BoolOption::ScreenshotNotify => {
             cfg.screenshot.notify_on_capture = !cfg.screenshot.notify_on_capture;
         }
+        BoolOption::VideoIncludeCursor => {
+            cfg.video.include_cursor = !cfg.video.include_cursor;
+        }
+        BoolOption::VideoShowHud => {
+            cfg.video.show_hud = !cfg.video.show_hud;
+        }
+        BoolOption::VideoRecordHistory => {
+            cfg.video.record_to_history = !cfg.video.record_to_history;
+        }
+        BoolOption::VideoCopyClipboard => {
+            cfg.video.copy_to_clipboard = !cfg.video.copy_to_clipboard;
+        }
+        BoolOption::VideoNotify => {
+            cfg.video.notify_on_capture = !cfg.video.notify_on_capture;
+        }
     }
 }
 
@@ -254,6 +270,13 @@ fn apply_numeric_step(cfg: &mut CopyrConfig, step: NumericStep) {
         NumericStep::UnfocusDelayMs(delta) => {
             cfg.behavior.close_on_unfocus_delay_ms =
                 (cfg.behavior.close_on_unfocus_delay_ms as isize + delta).clamp(0, 5_000) as u64;
+        }
+        NumericStep::VideoFps(delta) => {
+            cfg.video.fps = (cfg.video.fps as isize + delta).clamp(5, 60) as u32;
+        }
+        NumericStep::VideoMaxSecs(delta) => {
+            cfg.video.max_duration_secs =
+                (cfg.video.max_duration_secs as isize + delta).clamp(5, 3600) as u64;
         }
     }
 }

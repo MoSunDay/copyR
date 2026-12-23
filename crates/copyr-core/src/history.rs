@@ -238,12 +238,27 @@ pub fn clear_unpinned(state: &HistoryState) -> (HistoryState, Vec<u64>) {
     )
 }
 
-/// Collect all image content hashes currently referenced by history items (for blob GC).
+/// Collect all image content hashes currently referenced by history items (for PNG blob GC).
 pub fn referenced_image_hashes(state: &HistoryState) -> BTreeSet<String> {
     state
         .items
         .iter()
         .filter(|item| matches!(item.content, ItemContent::Image { .. }))
+        .map(|item| item.content_hash.clone())
+        .collect()
+}
+
+/// Collect all image and video content hashes currently referenced (for thumbnail cache GC).
+pub fn referenced_thumb_hashes(state: &HistoryState) -> BTreeSet<String> {
+    state
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.content,
+                ItemContent::Image { .. } | ItemContent::Video { .. }
+            )
+        })
         .map(|item| item.content_hash.clone())
         .collect()
 }
@@ -279,6 +294,21 @@ fn materialize_draft(draft: ClipboardDraft) -> Option<(String, ItemContent, Item
             }
             Some((content_hash, ItemContent::Image { meta }, source))
         }
+        ClipboardDraft::Video {
+            content_hash,
+            meta,
+            source,
+        } => {
+            if content_hash.is_empty()
+                || meta.byte_len == 0
+                || meta.width == 0
+                || meta.height == 0
+                || meta.file_path.trim().is_empty()
+            {
+                return None;
+            }
+            Some((content_hash, ItemContent::Video { meta }, source))
+        }
     }
 }
 
@@ -293,8 +323,11 @@ fn promote_or_update_existing(
     let mut item = items.remove(existing_idx);
     let id = item.id;
     item.updated_at_ms = now_ms;
-    if incoming_source == ItemSource::Screenshot {
-        item.source = ItemSource::Screenshot;
+    if matches!(
+        incoming_source,
+        ItemSource::Screenshot | ItemSource::VideoCapture
+    ) {
+        item.source = incoming_source;
     }
 
     if should_move_to_top {

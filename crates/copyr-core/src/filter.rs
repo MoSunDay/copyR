@@ -89,6 +89,12 @@ fn build_searchable_haystack(item: &ClipboardItem, case_insensitive: bool) -> St
                 meta.mime, meta.width, meta.height, source_tag
             )
         }
+        ItemContent::Video { meta } => {
+            format!(
+                "video 视频 mp4 录屏 截视频 {} {}x{} {}fps {}",
+                meta.mime, meta.width, meta.height, meta.fps, meta.file_path
+            )
+        }
     };
     if item.pinned {
         buf.push_str(" pinned 置顶");

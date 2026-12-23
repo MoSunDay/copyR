@@ -294,3 +294,45 @@ fn xwayland_advertised_mimes_and_on_demand_bmp_jpeg_encoding_work() {
     let jpg = encode_payload_for_mime(&img_payload, "image/jpeg");
     assert!(jpg.starts_with(&[0xFF, 0xD8]));
 }
+
+#[test]
+fn file_uri_payload_encodes_utf8_spaces_and_serves_uri_gnome_and_plain_mimes() {
+    let path = String::from("/home/m/Videos/录屏 clip 01.mp4");
+    let uri = path_to_file_uri(&path);
+    assert_eq!(
+        uri,
+        "file:///home/m/Videos/%E5%BD%95%E5%B1%8F%20clip%2001.mp4"
+    );
+
+    let payload = make_file_uri_payload(path.clone(), String::from("abc123"));
+    let mimes = advertised_mimes_for_payload(&payload);
+    assert!(mimes.contains(&"text/uri-list"));
+    assert!(mimes.contains(&"x-special/gnome-copied-files"));
+    assert!(mimes.contains(&"text/plain;charset=utf-8"));
+    assert!(mimes.contains(&INTERNAL_MARKER_MIME));
+
+    assert_eq!(
+        String::from_utf8(encode_payload_for_mime(&payload, "text/uri-list")).unwrap(),
+        format!("{uri}\r\n")
+    );
+    assert_eq!(
+        String::from_utf8(encode_payload_for_mime(
+            &payload,
+            "x-special/gnome-copied-files"
+        ))
+        .unwrap(),
+        format!("copy\n{uri}")
+    );
+    assert_eq!(
+        String::from_utf8(encode_payload_for_mime(
+            &payload,
+            "text/plain;charset=utf-8"
+        ))
+        .unwrap(),
+        path
+    );
+    assert_eq!(
+        encode_payload_for_mime(&payload, INTERNAL_MARKER_MIME),
+        b"copyr"
+    );
+}

@@ -4,6 +4,7 @@ pub mod mime;
 pub mod paste_policy;
 pub mod pipe;
 pub mod pipeline;
+pub mod video_ingest;
 pub mod wayland_dispatch;
 pub mod wayland_loop;
 pub mod wayland_offer;
@@ -22,10 +23,11 @@ pub const CRATE_NAME: &str = "copyr-clipboard";
 pub use mime::{
     advertised_mimes_for_payload, default_monitor_options, encode_payload_for_mime,
     has_password_hint_mime, has_unconditional_secret_mime, is_internal_offer, is_secret_hint_bytes,
-    make_image_payload, make_text_payload, normalize_image_to_png, payload_bytes_for_mime,
-    select_candidate_mimes, select_preferred_mime, ClipboardError, ClipboardEvent,
-    ClipboardPayload, DataControlProtocol, MimeChoice, MonitorOptions, DEFAULT_MAX_PAYLOAD_BYTES,
-    INTERNAL_MARKER_MIME, KEEPASS_SECRET_MIME, PASSWORD_HINT_MIME,
+    make_file_uri_payload, make_image_payload, make_text_payload, normalize_image_to_png,
+    path_to_file_uri, payload_bytes_for_mime, select_candidate_mimes, select_preferred_mime,
+    ClipboardError, ClipboardEvent, ClipboardPayload, DataControlProtocol, MimeChoice,
+    MonitorOptions, DEFAULT_MAX_PAYLOAD_BYTES, INTERNAL_MARKER_MIME, KEEPASS_SECRET_MIME,
+    PASSWORD_HINT_MIME,
 };
 pub use paste_policy::{
     choose_paste_shortcut, default_paste_plan, key_sequence_for_shortcut, minimal_paste_xkb_keymap,
@@ -38,6 +40,7 @@ pub use pipeline::{
     PipelineConfig, PipelineState, PipelineStats, SkipReason, SuppressedHash, DEFAULT_DEBOUNCE_MS,
     DEFAULT_SELF_SUPPRESS_MS,
 };
+pub use video_ingest::ingest_video_mp4;
 pub use wayland_loop::{
     active_protocol, read_current_payload, set_clipboard_payload, shutdown_clipboard,
     spawn_wayland_clipboard, ClipboardHandle,

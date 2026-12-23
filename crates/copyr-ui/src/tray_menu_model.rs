@@ -17,6 +17,7 @@ pub struct TrayMenuState {
     pub row_index_from_one: bool,
     pub filter_case_insensitive: bool,
     pub storing_enabled: bool,
+    pub recording_active: bool,
     pub paste_on_activate: bool,
 }
 
@@ -30,6 +31,7 @@ pub enum TrayMenuEvent {
     ImeCommit(String),
     ClickRow(usize),
     ActionScreenshot,
+    ActionRecord,
     ActionShowMain,
     ActionToggleStoring,
     Unfocused,
@@ -40,6 +42,7 @@ pub enum TrayMenuEvent {
 pub enum TrayMenuCommand {
     ActivateItem { item_id: u64, paste: bool },
     TriggerScreenshot,
+    ToggleVideoRecord,
     ShowMainWindow,
     ToggleStoring,
     Close,
@@ -55,6 +58,7 @@ pub fn init_tray_menu_state(cfg: &CopyrConfig) -> TrayMenuState {
         row_index_from_one: cfg.behavior.row_index_from_one,
         filter_case_insensitive: cfg.behavior.filter_case_insensitive,
         storing_enabled: cfg.history.store_enabled,
+        recording_active: false,
         paste_on_activate: cfg.tray.tray_item_paste,
     }
 }
@@ -73,7 +77,7 @@ pub fn tray_visible_items<'a>(
 /// Row height inside the compact `Alt+S` quick history popup.
 pub fn tray_row_height(item: &ClipboardItem, show_images: bool) -> f32 {
     match item.content {
-        ItemContent::Image { .. } if show_images => 52.0,
+        ItemContent::Image { .. } | ItemContent::Video { .. } if show_images => 52.0,
         _ => 34.0,
     }
 }
@@ -108,6 +112,7 @@ pub fn reduce_tray_menu_event(
     match event {
         TrayMenuEvent::Unfocused => (next, Some(TrayMenuCommand::Close)),
         TrayMenuEvent::ActionScreenshot => (next, Some(TrayMenuCommand::TriggerScreenshot)),
+        TrayMenuEvent::ActionRecord => (next, Some(TrayMenuCommand::ToggleVideoRecord)),
         TrayMenuEvent::ActionShowMain => (next, Some(TrayMenuCommand::ShowMainWindow)),
         TrayMenuEvent::ActionToggleStoring => (next, Some(TrayMenuCommand::ToggleStoring)),
         TrayMenuEvent::ClickRow(idx) => {

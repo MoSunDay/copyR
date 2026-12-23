@@ -172,6 +172,8 @@ panel = m0-panel
         .any(|c| c.existing_key == "binding_copyq_menu"));
 
     let (block1, _) = render_wayfire_managed_block(&table, "copyr").expect("render block");
+    assert!(block1.contains("binding_copyr_record = <ctrl> <alt> KEY_R"));
+    assert!(block1.contains("command_copyr_record = copyr record --autostart"));
     let merged1 = merge_wayfire_ini(original, &block1);
     assert!(merged1.contains(MANAGED_BEGIN));
     assert!(merged1.contains(MANAGED_END));

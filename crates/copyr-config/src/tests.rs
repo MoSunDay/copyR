@@ -186,3 +186,36 @@ size=12
         .skipped_keys
         .contains(&String::from("Shortcuts.process_manager")));
 }
+
+#[test]
+fn video_config_defaults_backward_compat_and_clamping() {
+    let missing = temp_config_path("video_compat");
+    let legacy_toml = r#"
+schema_version = 1
+
+[history]
+max_items = 200
+
+[screenshot]
+record_to_history = true
+"#;
+    let parsed = parse_config_str(legacy_toml, &missing).expect("legacy v1 loads cleanly");
+    assert_eq!(parsed.video, default_video_config());
+    assert_eq!(
+        parsed.shortcuts.global.get("record"),
+        Some(&vec![String::from("Ctrl+Alt+R")])
+    );
+
+    let out_of_range = r#"
+[video]
+fps = 999
+crf = 2
+max_duration_secs = 999999
+encoder = "unknown_backend"
+"#;
+    let clamped = parse_config_str(out_of_range, &missing).expect("clamp video bounds");
+    assert_eq!(clamped.video.fps, 60);
+    assert_eq!(clamped.video.crf, 14);
+    assert_eq!(clamped.video.max_duration_secs, 3600);
+    assert_eq!(clamped.video.encoder, "auto");
+}

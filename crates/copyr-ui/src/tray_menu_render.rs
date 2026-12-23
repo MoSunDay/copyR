@@ -12,6 +12,7 @@ use crate::main_model::{format_byte_size, DecodedThumb};
 use crate::main_rows::fit_rect;
 use crate::text::draw_text_line;
 use crate::tray_menu_model::{tray_row_height, tray_visible_items, TrayMenuEvent, TrayMenuState};
+use crate::video_render::draw_tray_video_row;
 use crate::widgets::{draw_button, draw_input_box};
 
 const PAD: f32 = 10.0;
@@ -217,6 +218,20 @@ pub fn render_tray_menu(
                         );
                     }
                 }
+                ItemContent::Video { meta } => {
+                    draw_tray_video_row(
+                        pixmap,
+                        row,
+                        cx,
+                        cw,
+                        state.show_images,
+                        item,
+                        meta,
+                        thumbs,
+                        scale,
+                        &pal,
+                    );
+                }
             }
 
             hits.push(HitTarget {
@@ -228,15 +243,24 @@ pub fn render_tray_menu(
     }
 
     let fy = height - FOOTER_H;
-    let bw = ((width - PAD * 2.0 - 12.0) / 3.0).max(70.0);
+    let bw = ((width - PAD * 2.0 - 18.0) / 4.0).max(60.0);
     let actions = [
         ("截屏", TrayMenuEvent::ActionScreenshot, false),
-        ("显示主窗口", TrayMenuEvent::ActionShowMain, false),
+        (
+            if state.recording_active {
+                "停录"
+            } else {
+                "录屏"
+            },
+            TrayMenuEvent::ActionRecord,
+            state.recording_active,
+        ),
+        ("主窗口", TrayMenuEvent::ActionShowMain, false),
         (
             if state.storing_enabled {
-                "暂停记录"
+                "暂停"
             } else {
-                "恢复记录"
+                "恢复"
             },
             TrayMenuEvent::ActionToggleStoring,
             !state.storing_enabled,

@@ -23,6 +23,7 @@ copyr-config.workspace = true
 copyr-store.workspace = true
 copyr-clipboard.workspace = true
 copyr-screenshot.workspace = true
+copyr-video.workspace = true
 copyr-hotkeys.workspace = true
 copyr-ipc.workspace = true
 copyr-ui.workspace = true

@@ -43,11 +43,13 @@ fn global_table_roundtrips_with_config_and_renders_wayfire_syntax() {
     );
 
     let (block, count) = render_wayfire_managed_block(&table, "copyr").expect("render block");
-    assert_eq!(count, 3);
+    assert_eq!(count, 4);
     assert!(block.contains("binding_copyr_menu = <alt> KEY_S"));
     assert!(block.contains("command_copyr_menu = copyr menu --autostart"));
     assert!(block.contains("binding_copyr_toggle = <super> KEY_V"));
     assert!(block.contains("binding_copyr_screenshot = <ctrl> <alt> KEY_A"));
+    assert!(block.contains("binding_copyr_record = <ctrl> <alt> KEY_R"));
+    assert!(block.contains("command_copyr_record = copyr record --autostart"));
 }
 
 #[test]
@@ -115,7 +117,7 @@ fn sync_wayfire_ini_file_writes_atomically_and_reports_no_change_on_repeat() {
     let table = default_global_shortcut_table();
     let r1 = sync_wayfire_ini_file(&ini_path, &table, "copyr").expect("first sync");
     assert!(r1.changed);
-    assert_eq!(r1.active_bindings, 3);
+    assert_eq!(r1.active_bindings, 4);
     assert!(r1.external_conflicts.is_empty());
 
     let r2 = sync_wayfire_ini_file(&ini_path, &table, "copyr").expect("second sync");

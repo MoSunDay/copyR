@@ -20,6 +20,7 @@ pub use io::{
 pub use schema::{
     default_app_shortcuts, default_behavior_config, default_config, default_global_shortcuts,
     default_history_config, default_screenshot_config, default_shortcuts_config,
-    default_tray_config, normalize_config, BehaviorConfig, CopyrConfig, HistoryConfig,
-    ScreenshotConfig, ShortcutsConfig, TrayConfig, CONFIG_SCHEMA_VERSION,
+    default_tray_config, default_video_config, normalize_config, BehaviorConfig, CopyrConfig,
+    HistoryConfig, ScreenshotConfig, ShortcutsConfig, TrayConfig, VideoConfig,
+    CONFIG_SCHEMA_VERSION,
 };

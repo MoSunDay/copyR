@@ -10,8 +10,8 @@ mod tests;
 pub const CRATE_NAME: &str = "copyr-store";
 
 pub use blob::{
-    atomic_write_bytes, gc_orphan_blobs, generate_thumbnail_png, load_image_bytes,
-    load_thumbnail_bytes, store_image_blob,
+    atomic_write_bytes, gc_orphan_blobs, gc_orphan_blobs_and_thumbs, generate_thumbnail_png,
+    load_image_bytes, load_thumbnail_bytes, store_image_blob, store_video_poster_thumb,
 };
 pub use db::{load_history, open_db, save_history, save_history_and_gc, store_disk_usage};
 pub use paths::{

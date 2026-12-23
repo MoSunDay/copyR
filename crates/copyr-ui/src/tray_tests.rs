@@ -115,17 +115,23 @@ fn tray_menu_quick_select_filter_and_hidpi_screenshot_thumb_render() {
 fn sni_icon_pixmaps_differ_between_active_and_paused_and_dbusmenu_maps_actions() {
     let active = build_sni_icon_pixmaps(true);
     let paused = build_sni_icon_pixmaps(false);
+    let recording = build_sni_icon_pixmaps_with_recording(true, true);
     assert_eq!(active.len(), 2);
     assert_eq!(active[0].0, 22);
     assert_eq!(active[0].2.len(), 22 * 22 * 4);
     assert_eq!(active[1].0, 32);
     assert_eq!(active[1].2.len(), 32 * 32 * 4);
     assert_ne!(active[0].2, paused[0].2);
+    assert_ne!(active[0].2, recording[0].2);
 
-    let active_entries = build_tray_menu_entries(true);
-    let paused_entries = build_tray_menu_entries(false);
-    assert_eq!(active_entries[2].label, "暂停记录");
-    assert_eq!(paused_entries[2].label, "恢复记录");
+    let active_entries = build_tray_menu_entries(true, false);
+    let paused_entries = build_tray_menu_entries(false, false);
+    let rec_entries = build_tray_menu_entries(true, true);
+    assert!(active_entries.iter().any(|e| e.label == "暂停记录"));
+    assert!(paused_entries.iter().any(|e| e.label == "恢复记录"));
+    assert!(active_entries.iter().any(|e| e.label == "区域录屏 (MP4)"));
+    assert!(rec_entries.iter().any(|e| e.label == "停止录屏 (MP4)"));
+    assert!(rec_entries.iter().any(|e| e.label == "取消录屏"));
     assert_eq!(
         tray_action_for_menu_id(1),
         Some(TrayAction::ToggleMainWindow)
@@ -137,6 +143,11 @@ fn sni_icon_pixmaps_differ_between_active_and_paused_and_dbusmenu_maps_actions()
         Some(TrayAction::OpenPreferences)
     );
     assert_eq!(tray_action_for_menu_id(5), Some(TrayAction::Exit));
+    assert_eq!(tray_action_for_menu_id(6), Some(TrayAction::RecordVideo));
+    assert_eq!(
+        tray_action_for_menu_id(7),
+        Some(TrayAction::CancelRecording)
+    );
 }
 
 #[test]

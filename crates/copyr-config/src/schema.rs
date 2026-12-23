@@ -16,6 +16,7 @@ pub struct CopyrConfig {
     pub behavior: BehaviorConfig,
     pub tray: TrayConfig,
     pub screenshot: ScreenshotConfig,
+    pub video: VideoConfig,
     pub shortcuts: ShortcutsConfig,
 }
 
@@ -69,6 +70,22 @@ pub struct ScreenshotConfig {
     pub notify_on_capture: bool,
 }
 
+/// Native Wayland screen video recording and MP4 encoding preferences.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoConfig {
+    pub output_dir: String,
+    pub fps: u32,
+    pub crf: u32,
+    pub max_duration_secs: u64,
+    pub include_cursor: bool,
+    pub record_to_history: bool,
+    pub copy_to_clipboard: bool,
+    pub show_hud: bool,
+    pub notify_on_capture: bool,
+    pub encoder: String,
+}
+
 /// Application and global shortcut bindings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -108,6 +125,12 @@ impl Default for ScreenshotConfig {
     }
 }
 
+impl Default for VideoConfig {
+    fn default() -> Self {
+        default_video_config()
+    }
+}
+
 impl Default for ShortcutsConfig {
     fn default() -> Self {
         default_shortcuts_config()
@@ -122,6 +145,7 @@ pub fn default_config() -> CopyrConfig {
         behavior: default_behavior_config(),
         tray: default_tray_config(),
         screenshot: default_screenshot_config(),
+        video: default_video_config(),
         shortcuts: default_shortcuts_config(),
     }
 }
@@ -180,6 +204,21 @@ pub fn default_screenshot_config() -> ScreenshotConfig {
     }
 }
 
+pub fn default_video_config() -> VideoConfig {
+    VideoConfig {
+        output_dir: String::new(),
+        fps: 30,
+        crf: 23,
+        max_duration_secs: 300,
+        include_cursor: true,
+        record_to_history: true,
+        copy_to_clipboard: true,
+        show_hud: true,
+        notify_on_capture: false,
+        encoder: String::from("auto"),
+    }
+}
+
 pub fn default_shortcuts_config() -> ShortcutsConfig {
     ShortcutsConfig {
         app: default_app_shortcuts(),
@@ -228,6 +267,8 @@ pub fn default_global_shortcuts() -> BTreeMap<String, Vec<String>> {
         ("toggle", &["Super+V"]),
         ("screenshot", &["Ctrl+Alt+A"]),
         ("screenshot_full", &[]),
+        ("record", &["Ctrl+Alt+R"]),
+        ("record_full", &[]),
         ("show_under_mouse", &[]),
         ("copy_next", &[]),
         ("copy_previous", &[]),
@@ -260,6 +301,14 @@ pub fn normalize_config(mut cfg: CopyrConfig) -> CopyrConfig {
     cfg.tray.tray_items = cfg.tray.tray_items.clamp(1, 50);
     cfg.behavior.window_width = cfg.behavior.window_width.clamp(320, 3840);
     cfg.behavior.window_height = cfg.behavior.window_height.clamp(240, 2160);
+    cfg.video.fps = cfg.video.fps.clamp(5, 60);
+    cfg.video.crf = cfg.video.crf.clamp(14, 35);
+    cfg.video.max_duration_secs = cfg.video.max_duration_secs.clamp(5, 3600);
+    let enc = cfg.video.encoder.trim().to_ascii_lowercase();
+    cfg.video.encoder = match enc.as_str() {
+        "auto" | "ffmpeg" | "gstreamer" | "builtin" => enc,
+        _ => String::from("auto"),
+    };
 
     for (key, default_bindings) in default_app_shortcuts() {
         cfg.shortcuts.app.entry(key).or_insert(default_bindings);

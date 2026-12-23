@@ -14,6 +14,7 @@ use crate::main_model::{
     MainViewState, ROW_GAP,
 };
 use crate::text::draw_text_line;
+use crate::video_render::draw_video_card_body;
 
 /// Render the visible slice of clipboard history cards inside `area` and append hit targets.
 #[allow(clippy::too_many_arguments)]
@@ -140,6 +141,11 @@ pub fn draw_history_list(
                     thumbs,
                     scale,
                     pal,
+                );
+            }
+            ItemContent::Video { meta } => {
+                draw_video_card_body(
+                    pixmap, card, content_x, content_w, item, meta, thumbs, scale, pal,
                 );
             }
         }

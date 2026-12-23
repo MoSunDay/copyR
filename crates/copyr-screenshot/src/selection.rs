@@ -12,6 +12,7 @@ pub struct OverlayOptions {
     pub dim_background: bool,
     pub show_size_badge: bool,
     pub min_selection_px: u32,
+    pub recording_mode: bool,
 }
 
 /// Default CopyQ-aligned overlay options.
@@ -20,6 +21,7 @@ pub fn default_overlay_options() -> OverlayOptions {
         dim_background: true,
         show_size_badge: true,
         min_selection_px: DEFAULT_MIN_SELECTION_PX,
+        recording_mode: false,
     }
 }
 
@@ -215,8 +217,13 @@ pub fn render_overlay_frame(
         }
     }
 
-    // CopyQ ScreenshotRectWidget double-line contrast border: white inner + black outer.
+    // Double-line contrast border: white inner + black (screenshot) or crimson (video) outer.
     let border_w = if hidpi_scale >= 1.4 { 2usize } else { 1usize };
+    let outer_color = if options.recording_mode {
+        [68, 68, 239, 255] // BGRA crimson #EF4444
+    } else {
+        [0, 0, 0, 255]
+    };
     draw_rect_outline(out_argb, w, h, rect, 0, border_w, [255, 255, 255, 255]);
     draw_rect_outline(
         out_argb,
@@ -225,12 +232,12 @@ pub fn render_overlay_frame(
         rect,
         border_w as isize,
         border_w,
-        [0, 0, 0, 255],
+        outer_color,
     );
 
     if options.show_size_badge {
         let glyph_scale = if hidpi_scale >= 1.4 { 2usize } else { 1usize };
-        draw_size_badge(out_argb, w, h, rect, glyph_scale);
+        draw_size_badge(out_argb, w, h, rect, glyph_scale, options.recording_mode);
     }
 }
 
@@ -280,12 +287,24 @@ fn fill_clamped_box(
     }
 }
 
-fn draw_size_badge(buf: &mut [u8], w: usize, h: usize, rect: PixelRect, scale: usize) {
-    let label = format!("{}x{}", rect.width, rect.height);
+fn draw_size_badge(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    rect: PixelRect,
+    scale: usize,
+    recording_mode: bool,
+) {
+    let label = if recording_mode {
+        format!("REC {}x{}", rect.width & !1, rect.height & !1)
+    } else {
+        format!("{}x{}", rect.width, rect.height)
+    };
     let pad = 6 * scale;
     let char_w = 6 * scale;
     let char_h = 7 * scale;
-    let badge_w = label.len() * char_w + pad * 2;
+    let dot_extra = if recording_mode { 10 * scale } else { 0 };
+    let badge_w = label.len() * char_w + pad * 2 + dot_extra;
     let badge_h = char_h + pad * 2;
 
     let bx = (rect.x as isize).clamp(4, (w as isize - badge_w as isize - 4).max(4));
@@ -304,11 +323,28 @@ fn draw_size_badge(buf: &mut [u8], w: usize, h: usize, rect: PixelRect, scale: u
         by,
         bx + badge_w as isize,
         by + badge_h as isize,
-        [24, 20, 18, 255],
+        if recording_mode {
+            [32, 22, 24, 255]
+        } else {
+            [24, 20, 18, 255]
+        },
     );
 
     let mut pen_x = bx + pad as isize;
     let pen_y = by + pad as isize;
+    if recording_mode {
+        fill_clamped_box(
+            buf,
+            w,
+            h,
+            pen_x,
+            pen_y + scale as isize,
+            pen_x + (6 * scale) as isize,
+            pen_y + (7 * scale) as isize,
+            [68, 68, 239, 255],
+        );
+        pen_x += dot_extra as isize;
+    }
     for ch in label.bytes() {
         let rows = glyph_5x7(ch);
         for (ry, bits) in rows.iter().enumerate() {
@@ -346,6 +382,9 @@ fn glyph_5x7(ch: u8) -> [u8; 7] {
         b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         b'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
         _ => [0x00; 7],
     }
 }

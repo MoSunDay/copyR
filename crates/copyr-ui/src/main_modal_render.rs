@@ -143,9 +143,12 @@ pub fn render_detail_modal(
                 let snippet = match &item.content {
                     ItemContent::Text { preview, .. } => Some(preview.clone()),
                     ItemContent::Image { .. } => None,
+                    ItemContent::Video { meta } => Some(meta.file_path.clone()),
                 };
                 let thumb = match &item.content {
-                    ItemContent::Image { .. } => thumbs.get(&item.content_hash),
+                    ItemContent::Image { .. } | ItemContent::Video { .. } => {
+                        thumbs.get(&item.content_hash)
+                    }
                     ItemContent::Text { .. } => None,
                 };
                 (

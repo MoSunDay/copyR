@@ -131,8 +131,8 @@ fn draw_top_bar(
     );
 
     let btn_specs = [
-        ("设置", MainEvent::ToolbarPreferences, 48.0, false),
-        ("+新建", MainEvent::ToolbarNewItem, 54.0, false),
+        ("设置", MainEvent::ToolbarPreferences, 44.0, false),
+        ("+新建", MainEvent::ToolbarNewItem, 50.0, false),
         (
             if state.storing_enabled {
                 "暂停"
@@ -140,10 +140,20 @@ fn draw_top_bar(
                 "恢复"
             },
             MainEvent::ToolbarToggleStoring,
-            48.0,
+            44.0,
             !state.storing_enabled,
         ),
-        ("截图", MainEvent::ToolbarScreenshot, 48.0, false),
+        (
+            if state.recording_active {
+                "停录"
+            } else {
+                "录屏"
+            },
+            MainEvent::ToolbarRecord,
+            44.0,
+            state.recording_active,
+        ),
+        ("截图", MainEvent::ToolbarScreenshot, 44.0, false),
     ];
 
     let mut rx = width - PAD;
@@ -170,7 +180,7 @@ fn draw_top_bar(
         pixmap,
         search_rect,
         &state.filter_query,
-        "直接打字过滤历史（文本 / 截图 / 分辨率）…",
+        "直接打字过滤（文本 / 截图 / 视频 / 分辨率）…",
         state.filter_focused,
         scale,
         pal,

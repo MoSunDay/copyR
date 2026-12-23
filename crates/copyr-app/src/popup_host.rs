@@ -25,6 +25,7 @@ use crate::daemon_state::{
     DaemonState,
 };
 use crate::ui_host::spawn_main_window;
+use crate::video_flow::{start_or_toggle_daemon_recording, RecordRequestParams};
 
 struct TrayMenuCtx {
     state: TrayMenuState,
@@ -52,15 +53,21 @@ pub fn spawn_tray_quick_menu(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc:
     let _ = thread::Builder::new()
         .name(String::from("copyr-tray-menu"))
         .spawn(move || {
-            let (cfg, history, thumbs) = {
+            let (cfg, history, thumbs, rec_active) = {
                 let Ok(st) = shared.lock() else {
                     return;
                 };
                 let t =
                     load_thumb_map_limited(&st.store_paths, &st.history, st.config.tray.tray_items);
-                (st.config.clone(), st.history.clone(), t)
+                (
+                    st.config.clone(),
+                    st.history.clone(),
+                    t,
+                    st.active_recording.is_some(),
+                )
             };
-            let init_state = init_tray_menu_state(&cfg);
+            let mut init_state = init_tray_menu_state(&cfg);
+            init_state.recording_active = rec_active;
             let vis = tray_visible_items(&init_state, &history);
             let pop_h = tray_popup_height(&vis, init_state.show_images);
             let (table, _) = app_table_from_config(&cfg.shortcuts.app);
@@ -119,7 +126,13 @@ pub fn spawn_tray_quick_menu(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc:
                     let _ = activate_item_by_id(&shared, item_id, paste);
                 }
                 Some(TrayMenuCommand::TriggerScreenshot) => {
+                    thread::sleep(Duration::from_millis(50));
                     let _ = run_daemon_screenshot(&shared, false);
+                }
+                Some(TrayMenuCommand::ToggleVideoRecord) => {
+                    thread::sleep(Duration::from_millis(50));
+                    let _ =
+                        start_or_toggle_daemon_recording(&shared, RecordRequestParams::default());
                 }
                 Some(TrayMenuCommand::ShowMainWindow) => {
                     spawn_main_window(Arc::clone(&shared), shutdown_tx);
@@ -249,6 +262,7 @@ fn handle_prefs_command(
     match cmd {
         PrefsCommand::CloseWithoutSaving => WindowControl::Close,
         PrefsCommand::SaveAndApply(saved_cfg) => {
+            let saved_cfg = *saved_cfg;
             if let Ok(mut st) = shared.lock() {
                 let _ = save_config_atomic(&st.config_path, &saved_cfg);
                 if saved_cfg.shortcuts.sync_wayfire {
@@ -276,7 +290,7 @@ fn handle_prefs_command(
                     let (next, _) = reduce_prefs_event(
                         state,
                         PrefsEvent::ApplyImportedConfig {
-                            config: imported.config,
+                            config: Box::new(imported.config),
                             summary,
                         },
                     );

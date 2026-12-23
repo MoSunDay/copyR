@@ -1,17 +1,17 @@
 # copyR 架构与功能边界规范
 
-`copyR` 是参考 [`hluk/CopyQ`](https://github.com/hluk/CopyQ) 设计的 **100% 纯 Rust、100% 纯 Wayland（零 X11 依赖）** 极简剪贴板历史、快捷键配置与原生截屏工具。
+`copyR` 是参考 [`hluk/CopyQ`](https://github.com/hluk/CopyQ) 设计的 **100% 纯 Rust、100% 纯 Wayland（零 X11 依赖）** 极简剪贴板历史、快捷键配置、原生截屏与区域/全屏截视频（MP4）工具。
 
 ## 1. 功能对齐矩阵与显式裁剪边界
 
-### 必须对齐 CopyQ 的五大核心能力
-| 能力域 | 对齐目标（CopyQ 参考） | copyR 实现要点 |
+### 必须对齐的核心能力
+| 能力域 | 对齐目标（CopyQ 参考 + 录屏增强） | copyR 实现要点 |
 |---|---|---|
-| 剪贴板记录与历史 | 单主列表持久化、`max_items = 200`、重复去重置顶（`move = true`）、Pin 免淘汰、源应用退出接管、暂停/恢复记录（`Ctrl+Shift+X`） | `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` + SQLite WAL + 内容寻址 PNG/缩略图 Blob |
-| 粘贴板记录截图 | `image/png` 等图片格式与截图自动落盘、缩略图预览、`F7` 大图预览、一键复写回贴 | 自身截图与外部工具（`grim`/`slurp`/浏览器/微信复制图片）统一归一化为 PNG 并按内容摘要去重 |
-| 原生选区截图 | 复刻 CopyQ `ScreenshotRectWidget` 与 `screenshotSelect()`（冻结全屏 + 十字准星 + 黑白双线反色选框 + 拖拽松手即截 + `Esc`/右键取消） | `ext_image_copy_capture_manager_v1` / `zwlr_screencopy_manager_v1` + `zwlr_layer_shell_v1` Overlay 层 + `wp_viewporter` 精确 HiDPI 映射 |
-| 相同快捷键体系 | 应用内快捷键（`Enter`/`Esc`/`Ctrl+C`/`Ctrl+V`/`Del`/`Ctrl+N`/`F2`/`F4`/`F7`/`Ctrl+F`/`Ctrl+G`/`Ctrl+Home`/`Ctrl+End`/`Ctrl+Up`/`Ctrl+Down`/`Ctrl+Shift+X`/`Ctrl+Shift+C`/`Ctrl+P`/`Ctrl+Q`/`Shift+F10`/`1..9`）+ 全局快捷键（`Alt+S`/`Super+V`/`Ctrl+Alt+A` 等） | `copyr-hotkeys` 规范按键模型 + `copyr-ipc` 单实例 CLI + Wayfire `wayfire.ini` 托管区块热同步 + XDG Portal 适配 |
-| 快捷键配置界面 | 复刻 CopyQ `ShortcutsWidget` + `ShortcutDialog`（应用内/全局双分组、过滤、按键录制、多键绑定、冲突检测、恢复默认） | TOML 原子落盘 + 一键导入 `~/.config/copyq/copyq.conf` 与 `copyq-commands.ini` |
+| 剪贴板记录与历史 | 单主列表持久化、`max_items = 200`、重复去重置顶（`move = true`）、Pin 免淘汰、源应用退出接管、暂停/恢复记录（`Ctrl+Shift+X`） | `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` + SQLite WAL + 内容寻址 PNG/缩略图 Blob + `text/uri-list` MP4 文件剪贴板 |
+| 粘贴板记录截图与视频 | `image/png` 等图片与 MP4 录屏自动入库、首帧缩略图预览、`F7` 预览、一键复写回贴与 `xdg-open` 播放 | 自身截图/录屏与外部工具（`grim`/`slurp`/浏览器/微信复制图片）统一按内容摘要去重并零回声抑制 |
+| 原生选区截图与截视频 | 复刻 CopyQ `ScreenshotRectWidget` 交互式选区（冻结全屏 + 十字准星 + 双线反色选框，录屏模式红框 + `REC W×H` 徽标），支持 `-g` 固定区域与全屏录制 | `ext_image_copy_capture_manager_v1` / `zwlr_screencopy_manager_v1` + `zwlr_layer_shell_v1` 选区/不抢焦点 HUD + 多后端流式 H.264/MP4 编码（`ffmpeg` / `gstreamer` / 纯 Rust `I_PCM` 兜底） |
+| 相同快捷键体系 | 应用内快捷键（18 项）+ 全局快捷键（13 项，含 `Alt+S`/`Super+V`/`Ctrl+Alt+A`/`Ctrl+Alt+R`） | `copyr-hotkeys` 规范按键模型 + `copyr-ipc` 单实例 CLI + Wayfire `wayfire.ini` 托管区块热同步 + XDG Portal 适配 |
+| 快捷键与录屏配置界面 | 复刻 CopyQ `ShortcutsWidget` + `ShortcutDialog`（应用内/全局双分组、过滤、按键录制、多键绑定、冲突检测、恢复默认）及 `[video]` 录屏参数 | TOML 原子落盘（含 `[video]` 向后兼容默认值）+ 一键导入 `~/.config/copyq/copyq.conf` 与 `copyq-commands.ini` |
 
 ### 显式简化与裁剪清单（禁止引入）
 - **零 X11 依赖**：不实现任何 X11 / XFixes / XTest / XGrabKey / XShm / XWayland 后端，禁止 `x11rb`、`x11-dl`、`xcb`、`arboard` 等依赖进入依赖树。
@@ -23,8 +23,8 @@
 | 场景 | 首选协议 | 回退协议 |
 |---|---|---|
 | 后台剪贴板监控与接管 | `ext_data_control_manager_v1` | `zwlr_data_control_manager_v1` |
-| 屏幕帧捕获 | `ext_image_copy_capture_manager_v1` | `zwlr_screencopy_manager_v1` |
-| 冻结选区浮层 / 快捷菜单 | `zwlr_layer_shell_v1` + `wp_viewporter` | `xdg_wm_base`（仅主窗口） |
+| 屏幕帧捕获与连续视频流 | `ext_image_copy_capture_manager_v1` | `zwlr_screencopy_manager_v1` |
+| 冻结选区浮层 / 录屏 HUD / 快捷菜单 | `zwlr_layer_shell_v1` + `wp_viewporter` | `xdg_wm_base`（仅主窗口） |
 | 激活条目自动回贴 | `zwp_virtual_keyboard_manager_v1` + `zwlr_foreign_toplevel_manager_v1` | 仅写剪贴板（关闭 `activate_pastes`） |
 | HiDPI 与光标/输入法 | `wp_fractional_scale_manager_v1` + `wp_cursor_shape_manager_v1` + `zwp_text_input_v3` | `wl_output` 整数缩放 |
 | 全局快捷键 | Wayfire `~/.config/wayfire.ini` 托管块 + `copyr-ipc` | `org.freedesktop.portal.GlobalShortcuts` |
@@ -37,6 +37,8 @@ copyr-app
  ├── copyr-ui ──┬── copyr-core
  │              ├── copyr-config
  │              └── copyr-hotkeys
+ ├── copyr-video ──┬── copyr-screenshot ── copyr-core
+ │                 └── copyr-core
  ├── copyr-ipc ─── copyr-core
  ├── copyr-hotkeys ── copyr-config
  ├── copyr-screenshot ── copyr-core
@@ -46,15 +48,16 @@ copyr-app
  └── copyr-core
 ```
 
-- **`copyr-core`**：不可变条目模型、内容指纹与纯函数历史状态机（零 I/O、零 Wayland 依赖）。
-- **`copyr-config`**：纯 TOML 配置模型、原子写盘与 CopyQ 既有配置导入器。
-- **`copyr-store`**：SQLite（WAL）元数据索引与内容寻址 PNG/缩略图 Blob 存储。
-- **`copyr-clipboard`**：纯 Wayland 剪贴板监听接管、防回环管线与 `virtual_keyboard` 自动粘贴。
-- **`copyr-screenshot`**：纯 Wayland 帧捕获、全屏冻结选区浮层与 PNG 编码。
-- **`copyr-hotkeys`**：规范化快捷键模型、冲突检测、动作分发与 Wayfire/Portal 全局同步。
-- **`copyr-ipc`**：单实例 Unix Socket 服务与 `copyr` CLI 协议编解码。
-- **`copyr-ui`**：轻量化纯 Wayland 主窗口、预览/内联编辑、快捷键设置界面与 SNI 托盘菜单。
-- **`copyr-app`**：命令行入口、守护进程生命周期与模块装配。
+- **`copyr-core`**：不可变条目模型（Text / Image / Video）、内容指纹与纯函数历史状态机（零 I/O、零 Wayland 依赖）。
+- **`copyr-config`**：纯 TOML 配置模型（含 `[video]` 配置）、原子写盘与 CopyQ 既有配置导入器。
+- **`copyr-store`**：SQLite（WAL）元数据索引（含无损在线列迁移）与内容寻址 PNG/视频首帧缩略图存储及 GC。
+- **`copyr-clipboard`**：纯 Wayland 剪贴板监听接管、`text/uri-list` 文件 URI 载荷、防回环管线与 `virtual_keyboard` 自动粘贴。
+- **`copyr-screenshot`**：纯 Wayland 帧捕获、全屏冻结选区浮层（截图/录屏双视觉模式）与 PNG 编码。
+- **`copyr-video`**：纯 Wayland 持续帧流单次裁切、不抢焦点 `zwlr_layer_shell_v1` 录屏 HUD、CFR 节拍器与流式 H.264/MP4 编码器（`ffmpeg` / `gstreamer` / 零依赖纯 Rust `I_PCM` + `faststart` ISO BMFF 封装器）。
+- **`copyr-hotkeys`**：规范化快捷键模型（18 应用内 + 13 全局）、冲突检测、动作分发与 Wayfire/Portal 全局同步。
+- **`copyr-ipc`**：单实例 Unix Socket 服务与 `copyr` CLI 协议编解码（含 `record` / `record stop|cancel|status` / `-g`）。
+- **`copyr-ui`**：轻量化纯 Wayland 主窗口（含视频卡片/录屏状态栏）、`F7` 视频预览/内联编辑、偏好设置界面与 SNI 动态红点托盘菜单。
+- **`copyr-app`**：命令行入口、守护进程生命周期、录屏后台会话协调与模块装配。
 
 ## 4. 工程红线
 

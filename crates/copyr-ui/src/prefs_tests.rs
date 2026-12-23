@@ -20,7 +20,7 @@ fn prefs_workflow_filters_records_detects_conflicts_and_saves_config() {
     assert!(filtered_app_rows(&s1).is_empty());
 
     let (s2, _) = reduce_prefs_event(&s1, PrefsEvent::FilterClear);
-    assert_eq!(filtered_global_rows(&s2).len(), 11);
+    assert_eq!(filtered_global_rows(&s2).len(), 13);
 
     // 2. Open capture modal on ShowItemPreview and record F2 (conflicts with EditItem!).
     let (s3, _) = reduce_prefs_event(
@@ -109,7 +109,7 @@ fn prefs_workflow_filters_records_detects_conflicts_and_saves_config() {
     let (s10, _) = reduce_prefs_event(
         &s9,
         PrefsEvent::ApplyImportedConfig {
-            config: imported.config,
+            config: Box::new(imported.config),
             summary: String::from("已导入"),
         },
     );

@@ -229,3 +229,64 @@ fn live_wayland_grim_screenshot_captured_into_history_once() {
     }
     shutdown_clipboard(handle);
 }
+
+#[test]
+fn video_ingest_records_once_and_suppresses_path_and_uri_clipboard_echoes() {
+    let policy = default_history_policy();
+    let cfg = default_pipeline_config();
+    let pipe = init_pipeline(true);
+    let hist = empty_history();
+
+    let path = String::from("/home/m/Videos/copyr-video-demo 1.mp4");
+    let hash = copyr_core::hash_video_mp4(b"mp4-content-demo");
+    let meta = copyr_core::VideoMeta {
+        width: 1280,
+        height: 720,
+        duration_ms: 3_000,
+        frame_count: 90,
+        fps: 30,
+        byte_len: 350_000,
+        mime: String::from("video/mp4"),
+        file_path: path.clone(),
+    };
+
+    let out = ingest_video_mp4(
+        &pipe,
+        &hist,
+        hash.clone(),
+        meta,
+        vec![1, 2, 3, 4],
+        &policy,
+        &cfg,
+        5_000,
+    );
+    assert!(matches!(out.action, IngestAction::StoreVideo { id: 1, .. }));
+    assert_eq!(out.history.items.len(), 1);
+    assert_eq!(out.pipeline.stats.captured_videos, 1);
+
+    // Simulated XWayland bridge echoing plain path text must be suppressed.
+    let echo_path = ClipboardEvent::Captured(make_text_payload(path.clone()));
+    let after_path =
+        ingest_clipboard_event(&out.pipeline, &out.history, echo_path, &policy, &cfg, 5_100);
+    assert_eq!(
+        after_path.action,
+        IngestAction::NoOp(SkipReason::SelfSuppressed)
+    );
+    assert_eq!(after_path.history.items.len(), 1);
+
+    // Simulated bridge echoing file:// URI text must also be suppressed.
+    let echo_uri = ClipboardEvent::Captured(make_text_payload(path_to_file_uri(&path)));
+    let after_uri = ingest_clipboard_event(
+        &after_path.pipeline,
+        &after_path.history,
+        echo_uri,
+        &policy,
+        &cfg,
+        5_200,
+    );
+    assert_eq!(
+        after_uri.action,
+        IngestAction::NoOp(SkipReason::SelfSuppressed)
+    );
+    assert_eq!(after_uri.history.items.len(), 1);
+}

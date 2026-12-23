@@ -189,3 +189,69 @@ fn loads_200_items_with_50_screenshots_fast() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn migrates_legacy_v1_db_and_persists_video_with_poster_thumb_gc() {
+    let root = temp_store_root("video_migrate");
+    let paths = store_paths(root.clone());
+    ensure_store_dirs(&paths).expect("mkdir");
+
+    // Seed an exact legacy v1 schema DB (without video_* columns) containing one text item.
+    {
+        let conn = rusqlite::Connection::open(&paths.db_path).expect("open raw db");
+        conn.execute_batch(
+            "CREATE TABLE schema_meta (version INTEGER PRIMARY KEY);
+             INSERT INTO schema_meta(version) VALUES (1);
+             CREATE TABLE history_items (
+                 id INTEGER PRIMARY KEY, position INTEGER NOT NULL,
+                 content_hash TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+                 text_body TEXT, img_width INTEGER, img_height INTEGER,
+                 img_byte_len INTEGER, img_mime TEXT,
+                 pinned INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+             );
+             INSERT INTO history_items VALUES
+               (1, 0, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                'text', 'legacy text', NULL, NULL, NULL, NULL, 1, 'clipboard', 10, 10);",
+        )
+        .expect("seed v1");
+    }
+
+    let loaded = load_history(&paths).expect("migrate + load legacy v1");
+    assert_eq!(loaded.items.len(), 1);
+
+    let poster = make_png(640, 360, 77);
+    let vhash = copyr_core::hash_video_mp4(b"mp4-demo-payload");
+    store_video_poster_thumb(&paths, &vhash, &poster).expect("store poster thumb");
+    let meta = copyr_core::VideoMeta {
+        width: 640,
+        height: 360,
+        duration_ms: 2_500,
+        frame_count: 75,
+        fps: 30,
+        byte_len: 123_456,
+        mime: String::from("video/mp4"),
+        file_path: String::from("/tmp/demo-video.mp4"),
+    };
+    let next = push_item(
+        &loaded,
+        copyr_core::video_draft_from_mp4(vhash.clone(), meta, ItemSource::VideoCapture),
+        &default_history_policy(),
+        500,
+    )
+    .state;
+    let gc = save_history_and_gc(&paths, &next).expect("save video + gc");
+    assert_eq!(gc.removed_thumbs, 0);
+    assert!(!load_thumbnail_bytes(&paths, &vhash)
+        .expect("video poster thumb retained")
+        .is_empty());
+
+    let reloaded = load_history(&paths).expect("reload migrated + video");
+    assert_eq!(reloaded, next);
+    assert!(matches!(
+        reloaded.items[0].content,
+        ItemContent::Video { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}

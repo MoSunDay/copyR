@@ -44,6 +44,7 @@ pub struct PipelineStats {
     pub captured_text: u64,
     pub captured_images: u64,
     pub captured_screenshots: u64,
+    pub captured_videos: u64,
     pub suppressed_duplicates: u64,
     pub skipped_paused: u64,
     pub skipped_sensitive: u64,
@@ -54,7 +55,7 @@ pub struct PipelineStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineState {
     pub storing_enabled: bool,
-    pub suppressed: Option<SuppressedHash>,
+    pub suppressed: Vec<SuppressedHash>,
     pub last_seen: Option<(String, u64)>,
     pub stats: PipelineStats,
 }
@@ -86,6 +87,12 @@ pub enum IngestAction {
         height: u32,
         evicted_ids: Vec<u64>,
     },
+    StoreVideo {
+        id: u64,
+        content_hash: String,
+        poster_png: Vec<u8>,
+        evicted_ids: Vec<u64>,
+    },
     Promoted {
         id: u64,
     },
@@ -104,7 +111,7 @@ pub struct IngestOutcome {
 pub fn init_pipeline(storing_enabled: bool) -> PipelineState {
     PipelineState {
         storing_enabled,
-        suppressed: None,
+        suppressed: Vec::new(),
         last_seen: None,
         stats: PipelineStats::default(),
     }
@@ -130,11 +137,18 @@ pub fn arm_self_suppression(
     now_ms: u64,
     window_ms: u64,
 ) -> PipelineState {
+    let mut suppressed: Vec<SuppressedHash> = state
+        .suppressed
+        .iter()
+        .filter(|e| now_ms <= e.expires_at_ms && e.content_hash != content_hash)
+        .cloned()
+        .collect();
+    suppressed.push(SuppressedHash {
+        content_hash,
+        expires_at_ms: now_ms.saturating_add(window_ms),
+    });
     PipelineState {
-        suppressed: Some(SuppressedHash {
-            content_hash,
-            expires_at_ms: now_ms.saturating_add(window_ms),
-        }),
+        suppressed,
         ..state.clone()
     }
 }
@@ -309,6 +323,28 @@ fn commit_payload(
                 }
             }
         }
+        ClipboardPayload::FileUri { path, .. } => {
+            let outcome = push_item(history, text_draft(path, source), policy, now_ms);
+            match outcome.effect {
+                PushEffect::Ignored => noop(pipeline, history, SkipReason::Empty),
+                PushEffect::Inserted { id, evicted_ids } => {
+                    pipeline.stats.captured_text += 1;
+                    IngestOutcome {
+                        pipeline,
+                        history: outcome.state,
+                        action: IngestAction::StoreText { id, evicted_ids },
+                    }
+                }
+                PushEffect::MovedToTop { id } | PushEffect::UpdatedInPlace { id } => {
+                    pipeline.stats.captured_text += 1;
+                    IngestOutcome {
+                        pipeline,
+                        history: outcome.state,
+                        action: IngestAction::Promoted { id },
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -316,14 +352,17 @@ fn payload_hash(payload: &ClipboardPayload) -> &str {
     match payload {
         ClipboardPayload::Text { content_hash, .. } => content_hash,
         ClipboardPayload::ImagePng { content_hash, .. } => content_hash,
+        ClipboardPayload::FileUri { content_hash, .. } => content_hash,
     }
 }
 
-fn prune_expired_suppression(state: &PipelineState, now_ms: u64) -> PipelineState {
+pub(crate) fn prune_expired_suppression(state: &PipelineState, now_ms: u64) -> PipelineState {
     let suppressed = state
         .suppressed
-        .clone()
-        .filter(|entry| now_ms <= entry.expires_at_ms);
+        .iter()
+        .filter(|entry| now_ms <= entry.expires_at_ms)
+        .cloned()
+        .collect();
     PipelineState {
         suppressed,
         ..state.clone()
@@ -333,8 +372,8 @@ fn prune_expired_suppression(state: &PipelineState, now_ms: u64) -> PipelineStat
 fn is_suppressed(state: &PipelineState, hash: &str, now_ms: u64) -> bool {
     state
         .suppressed
-        .as_ref()
-        .is_some_and(|entry| entry.content_hash == hash && now_ms <= entry.expires_at_ms)
+        .iter()
+        .any(|entry| entry.content_hash == hash && now_ms <= entry.expires_at_ms)
 }
 
 fn is_debounced(state: &PipelineState, hash: &str, now_ms: u64, window_ms: u64) -> bool {
@@ -344,7 +383,11 @@ fn is_debounced(state: &PipelineState, hash: &str, now_ms: u64, window_ms: u64) 
         .is_some_and(|(prev_hash, ts)| prev_hash == hash && now_ms.saturating_sub(*ts) < window_ms)
 }
 
-fn noop(pipeline: PipelineState, history: &HistoryState, reason: SkipReason) -> IngestOutcome {
+pub(crate) fn noop(
+    pipeline: PipelineState,
+    history: &HistoryState,
+    reason: SkipReason,
+) -> IngestOutcome {
     IngestOutcome {
         pipeline,
         history: history.clone(),

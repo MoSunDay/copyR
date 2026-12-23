@@ -88,7 +88,7 @@ pub fn commit_encoded_screenshot(
                 save_history_and_gc(store_paths, &outcome.history)?;
                 Some(*id)
             }
-            IngestAction::StoreText { id, .. } => {
+            IngestAction::StoreText { id, .. } | IngestAction::StoreVideo { id, .. } => {
                 save_history_and_gc(store_paths, &outcome.history)?;
                 Some(*id)
             }

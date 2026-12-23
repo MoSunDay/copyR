@@ -15,6 +15,7 @@ use crate::main_model::{
 use crate::main_overlays::{source_label, wrap_text_lines, PreviewZoomMode};
 use crate::main_rows::fit_rect;
 use crate::text::draw_text_line;
+use crate::video_render::render_video_preview;
 use crate::widgets::draw_button;
 
 const WIDE_SPLIT_THRESHOLD: f32 = 760.0;
@@ -130,6 +131,10 @@ pub fn render_preview_pane(
                 pal,
                 hits,
             );
+        }
+        ItemContent::Video { meta } => {
+            let poster = thumbs.get(&item.content_hash);
+            render_video_preview(pixmap, area, scale, item, meta, poster, pal, hits);
         }
     }
 }

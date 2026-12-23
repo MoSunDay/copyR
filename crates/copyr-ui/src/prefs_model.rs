@@ -50,6 +50,11 @@ pub enum BoolOption {
     ScreenshotDimBackground,
     ScreenshotShowSizeBadge,
     ScreenshotNotify,
+    VideoIncludeCursor,
+    VideoShowHud,
+    VideoRecordHistory,
+    VideoCopyClipboard,
+    VideoNotify,
 }
 
 /// Numeric step adjustment keys.
@@ -58,6 +63,8 @@ pub enum NumericStep {
     MaxItems(isize),
     TrayItems(isize),
     UnfocusDelayMs(isize),
+    VideoFps(isize),
+    VideoMaxSecs(isize),
 }
 
 /// Immutable state of the Preferences & Shortcuts dialog.
@@ -114,7 +121,7 @@ pub enum PrefsEvent {
     RestoreCopyqDefaults,
     RequestImportCopyq,
     ApplyImportedConfig {
-        config: CopyrConfig,
+        config: Box<CopyrConfig>,
         summary: String,
     },
     RequestClearHistory,
@@ -125,7 +132,7 @@ pub enum PrefsEvent {
 /// Side-effect command emitted to the host window / daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrefsCommand {
-    SaveAndApply(CopyrConfig),
+    SaveAndApply(Box<CopyrConfig>),
     ImportFromCopyq,
     ClearUnpinnedHistory,
     CloseWithoutSaving,

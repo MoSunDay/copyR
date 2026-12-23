@@ -1,6 +1,5 @@
 //! Shared daemon state, clipboard ingestion, item activation/auto-paste, and store helpers.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -9,25 +8,21 @@ use std::time::Duration;
 use anyhow::Result;
 use copyr_clipboard::{
     arm_self_suppression, default_paste_plan, default_pipeline_config, execute_wayland_paste,
-    ingest_clipboard_event, init_pipeline, make_image_payload, make_text_payload,
-    read_current_payload, set_clipboard_payload, set_storing_enabled, ClipboardEvent,
-    ClipboardHandle, ClipboardPayload, IngestAction, PipelineConfig, PipelineState,
+    ingest_clipboard_event, init_pipeline, make_text_payload, read_current_payload,
+    set_clipboard_payload, set_storing_enabled, ClipboardEvent, ClipboardHandle, ClipboardPayload,
+    IngestAction, PipelineConfig, PipelineState,
 };
 use copyr_config::{load_config_or_default, save_config_atomic, CopyrConfig};
-use copyr_core::{
-    activate_item, hash_text, ClipboardItem, HistoryPolicy, HistoryState, ItemContent, ItemSource,
-};
-use copyr_ipc::HistorySummary;
-use copyr_store::{
-    load_history, load_image_bytes, load_thumbnail_bytes, save_history_and_gc, store_image_blob,
-    StorePaths,
-};
-use copyr_ui::{
-    decode_png_thumb, default_png_export_name, export_png_atomically, update_sni_storing_state,
-    ClipboardSnapshotView, DecodedThumb, SniTrayHandle,
-};
+use copyr_core::{activate_item, hash_text, HistoryPolicy, HistoryState, ItemContent};
+use copyr_store::{load_history, save_history_and_gc, store_image_blob, StorePaths};
+use copyr_ui::{decode_png_thumb, update_sni_storing_state, ClipboardSnapshotView, SniTrayHandle};
 
+pub use crate::daemon_helpers::{
+    export_item_png_to_pictures, item_to_payload, load_thumb_map_limited, summarize_history,
+    sync_thumb_map,
+};
 use crate::screenshot_flow::{now_epoch_ms, run_screenshot_workflow};
+use crate::video_flow::ActiveDaemonRecording;
 
 /// Mutable runtime state coordinated across IPC, clipboard monitor, SNI tray, and UI threads.
 pub struct DaemonState {
@@ -40,6 +35,7 @@ pub struct DaemonState {
     pub cursor_idx: usize,
     pub clip_handle: Option<ClipboardHandle>,
     pub sni_handle: Option<SniTrayHandle>,
+    pub active_recording: Option<ActiveDaemonRecording>,
     pub main_open: bool,
     pub menu_open: bool,
     pub prefs_open: bool,
@@ -72,6 +68,7 @@ pub fn init_daemon_state(
         cursor_idx: 0,
         clip_handle,
         sni_handle: None,
+        active_recording: None,
         main_open: false,
         menu_open: false,
         prefs_open: false,
@@ -112,6 +109,7 @@ pub fn apply_clipboard_event(shared: &Arc<Mutex<DaemonState>>, event: ClipboardE
                 st.cursor_idx = 0;
             }
         }
+        IngestAction::StoreVideo { .. } => {}
         IngestAction::NoOp(_) => {}
     }
 }
@@ -135,6 +133,10 @@ pub fn activate_item_by_id(
         let now = now_epoch_ms();
         let suppress_ms = st.pipeline_cfg.self_suppress_ms;
         st.pipeline = arm_self_suppression(&st.pipeline, hash, now, suppress_ms);
+        if let ItemContent::Video { meta } = &item.content {
+            st.pipeline =
+                arm_self_suppression(&st.pipeline, hash_text(&meta.file_path), now, suppress_ms);
+        }
         if let Some(handle) = st.clip_handle.as_ref() {
             set_clipboard_payload(handle, payload)?;
         }
@@ -173,8 +175,16 @@ pub fn copy_items_by_ids(shared: &Arc<Mutex<DaemonState>>, ids: &[u64]) -> Resul
         if let Some(item) = st.history.items.iter().find(|it| it.id == ids[0]).cloned() {
             let payload = item_to_payload(&st.store_paths, &item)?;
             let suppress_ms = st.pipeline_cfg.self_suppress_ms;
-            st.pipeline =
-                arm_self_suppression(&st.pipeline, item.content_hash, now_epoch_ms(), suppress_ms);
+            let now = now_epoch_ms();
+            st.pipeline = arm_self_suppression(&st.pipeline, item.content_hash, now, suppress_ms);
+            if let ItemContent::Video { meta } = &item.content {
+                st.pipeline = arm_self_suppression(
+                    &st.pipeline,
+                    hash_text(&meta.file_path),
+                    now,
+                    suppress_ms,
+                );
+            }
             if let Some(handle) = st.clip_handle.as_ref() {
                 set_clipboard_payload(handle, payload)?;
             }
@@ -186,6 +196,7 @@ pub fn copy_items_by_ids(shared: &Arc<Mutex<DaemonState>>, ids: &[u64]) -> Resul
         .filter_map(|id| st.history.items.iter().find(|it| it.id == *id))
         .filter_map(|it| match &it.content {
             ItemContent::Text { body, .. } => Some(body.clone()),
+            ItemContent::Video { meta } => Some(meta.file_path.clone()),
             ItemContent::Image { .. } => None,
         })
         .collect();
@@ -221,7 +232,7 @@ pub fn run_daemon_screenshot(
     shared: &Arc<Mutex<DaemonState>>,
     full_screen: bool,
 ) -> Result<String> {
-    let (paths, history, pipeline, policy, pcfg, scfg, clip_opt) = {
+    let (paths, history, pipeline, policy, pcfg, scfg) = {
         let st = shared
             .lock()
             .map_err(|_| anyhow::anyhow!("daemon lock poisoned"))?;
@@ -232,11 +243,8 @@ pub fn run_daemon_screenshot(
             policy_from_config(&st.config),
             st.pipeline_cfg,
             st.config.screenshot.clone(),
-            st.clip_handle.as_ref().is_some(),
         )
     };
-    let _ = clip_opt;
-    // Acquire live clipboard handle only for publishing after overlay finishes.
     let res = {
         let st = shared
             .lock()
@@ -295,106 +303,11 @@ pub fn build_live_clipboard_snapshot(shared: &Arc<Mutex<DaemonState>>) -> Clipbo
             height,
             mime: String::from("image/png"),
         },
-    }
-}
-
-/// Incrementally synchronize decoded PNG thumbnails for `history`, pruning evicted entries
-/// and loading only newly added image hashes (zero disk I/O on steady-state redraws).
-pub fn sync_thumb_map(
-    paths: &StorePaths,
-    history: &HistoryState,
-    cache: &mut HashMap<String, DecodedThumb>,
-    limit: Option<usize>,
-) {
-    let mut active_hashes = std::collections::HashSet::new();
-    let iter = history
-        .items
-        .iter()
-        .take(limit.unwrap_or(history.items.len()));
-    for item in iter {
-        if matches!(item.content, ItemContent::Image { .. }) {
-            active_hashes.insert(item.content_hash.as_str());
-            if !cache.contains_key(&item.content_hash) {
-                if let Ok(bytes) = load_thumbnail_bytes(paths, &item.content_hash) {
-                    if let Some(thumb) = decode_png_thumb(&bytes) {
-                        cache.insert(item.content_hash.clone(), thumb);
-                    }
-                }
-            }
-        }
-    }
-    cache.retain(|k, _| active_hashes.contains(k.as_str()));
-}
-
-/// Load decoded PNG thumbnails for up to `limit` leading items (fast path for `Alt+S` popup).
-pub fn load_thumb_map_limited(
-    paths: &StorePaths,
-    history: &HistoryState,
-    limit: usize,
-) -> HashMap<String, DecodedThumb> {
-    let mut map = HashMap::new();
-    sync_thumb_map(paths, history, &mut map, Some(limit));
-    map
-}
-
-/// Export an image history item to `$XDG_PICTURES_DIR` (or `~/Pictures`).
-pub fn export_item_png_to_pictures(paths: &StorePaths, item: &ClipboardItem) -> Result<PathBuf> {
-    let png = load_image_bytes(paths, &item.content_hash)?;
-    let base = std::env::var_os("XDG_PICTURES_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures")))
-        .unwrap_or_else(std::env::temp_dir);
-    let dest = base.join(default_png_export_name(item));
-    export_png_atomically(&png, &dest)?;
-    Ok(dest)
-}
-
-/// Build compact IPC history summaries for `copyr list`.
-pub fn summarize_history(history: &HistoryState, limit: usize) -> Vec<HistorySummary> {
-    history
-        .items
-        .iter()
-        .take(limit)
-        .enumerate()
-        .map(|(index, item)| match &item.content {
-            ItemContent::Text { preview, .. } => HistorySummary {
-                index,
-                id: item.id,
-                kind: String::from("text"),
-                preview: preview.lines().next().unwrap_or("").to_string(),
-                pinned: item.pinned,
-                source: source_tag(item.source),
-                width: None,
-                height: None,
-            },
-            ItemContent::Image { meta } => HistorySummary {
-                index,
-                id: item.id,
-                kind: String::from("image"),
-                preview: format!("{}x{} ({} B)", meta.width, meta.height, meta.byte_len),
-                pinned: item.pinned,
-                source: source_tag(item.source),
-                width: Some(meta.width),
-                height: Some(meta.height),
-            },
-        })
-        .collect()
-}
-
-fn source_tag(src: ItemSource) -> String {
-    match src {
-        ItemSource::Clipboard => String::from("clipboard"),
-        ItemSource::Screenshot => String::from("screenshot"),
-        ItemSource::Manual => String::from("manual"),
-    }
-}
-
-fn item_to_payload(paths: &StorePaths, item: &ClipboardItem) -> Result<ClipboardPayload> {
-    match &item.content {
-        ItemContent::Text { body, .. } => Ok(make_text_payload(body.clone())),
-        ItemContent::Image { meta } => {
-            let png = load_image_bytes(paths, &item.content_hash)?;
-            Ok(make_image_payload(png, meta.width, meta.height))
-        }
+        Some(ClipboardPayload::FileUri { path, content_hash }) => ClipboardSnapshotView::Text {
+            digest: content_hash,
+            byte_len: path.len(),
+            text: path,
+            mime: String::from("text/uri-list"),
+        },
     }
 }

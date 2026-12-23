@@ -75,6 +75,7 @@ pub fn reduce_main_event(
             (next, None)
         }
         MainEvent::ToolbarScreenshot => (next, Some(MainCommand::TriggerScreenshot)),
+        MainEvent::ToolbarRecord => (next, Some(MainCommand::ToggleVideoRecord)),
         MainEvent::ToolbarToggleStoring => (next, Some(MainCommand::ToggleStoring)),
         MainEvent::ToolbarNewItem => (enter_new_item_editor(next), None),
         MainEvent::ToolbarPreferences => (next, Some(MainCommand::OpenPreferences)),
@@ -96,6 +97,13 @@ pub fn reduce_main_event(
             let cmd = filtered.get(next.selected_pos).and_then(|(_, item)| {
                 matches!(item.content, ItemContent::Image { .. })
                     .then_some(MainCommand::SaveImageAsPng(item.id))
+            });
+            (next, cmd)
+        }
+        MainEvent::OpenSelectedVideo => {
+            let cmd = filtered.get(next.selected_pos).and_then(|(_, item)| {
+                matches!(item.content, ItemContent::Video { .. })
+                    .then_some(MainCommand::OpenVideoFile(item.id))
             });
             (next, cmd)
         }
