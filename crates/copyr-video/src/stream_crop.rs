@@ -6,15 +6,19 @@ use std::time::{Duration, Instant};
 
 use copyr_screenshot::{
     apply_output_transform, convert_shm_to_rgba, create_shm_mapping, create_wl_shm_buffer,
-    mapping_as_slice, pixel_format_from_wl, pixel_format_to_wl, OutputTransform, PixelFormat,
+    mapping_as_slice, pixel_format_to_wl, select_best_wlr_buffer, OutputTransform, PixelFormat,
     PixelRect, ShmMapping,
 };
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, EventQueue, QueueHandle};
+use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
 use crate::model::VideoError;
 use crate::stream_capture::FrameGrab;
+use crate::stream_damage::{
+    copy_row_to_layout_checked, copy_shm_region_layout_checked, RawPixelLayout,
+};
 use crate::stream_dispatch::StreamState;
 
 /// Reusable `wl_shm` capture buffer kept alive across frames (zero per-frame memfd churn).
@@ -28,9 +32,10 @@ pub(crate) struct ReusableShmBuffer {
     pub format: PixelFormat,
 }
 
-/// Single-pass direct region crop + pixel swizzle from a `wl_shm` buffer into tightly packed `RGBA8`.
+/// Single-pass direct region crop + pixel swizzle into `dst_rgba`, returning `true` if any
+/// destination pixel changed (enabling O(1) static-region dedup without extra buffer copies).
 #[allow(clippy::too_many_arguments)]
-pub fn copy_shm_region_to_rgba(
+pub fn copy_shm_region_to_rgba_checked(
     raw: &[u8],
     full_w: u32,
     full_h: u32,
@@ -40,14 +45,14 @@ pub fn copy_shm_region_to_rgba(
     transform: OutputTransform,
     region: PixelRect,
     dst_rgba: &mut Vec<u8>,
-) -> Result<(), VideoError> {
+) -> Result<bool, VideoError> {
     if region.width == 0 || region.height == 0 {
         return Err(VideoError::InvalidGeometry(String::from("empty region")));
     }
     if transform != OutputTransform::Normal {
         let full = convert_shm_to_rgba(raw, full_w, full_h, stride, format, y_invert)?;
         let (tw, th, rotated) = apply_output_transform(&full, full_w, full_h, transform);
-        return copy_rgba_subrect(&rotated, tw, th, region, dst_rgba);
+        return copy_rgba_subrect_checked(&rotated, tw, th, region, dst_rgba);
     }
 
     let fw = full_w as usize;
@@ -72,7 +77,11 @@ pub fn copy_shm_region_to_rgba(
     let ry = region.y as usize;
     let rw = region.width as usize;
     let rh = region.height as usize;
-    dst_rgba.resize(rw * rh * 4, 0);
+    let needed = rw * rh * 4;
+    let mut changed = dst_rgba.len() != needed;
+    if changed {
+        dst_rgba.resize(needed, 0);
+    }
 
     for row in 0..rh {
         let src_y = if y_invert {
@@ -83,15 +92,39 @@ pub fn copy_shm_region_to_rgba(
         let src_off = src_y * s + rx * 4;
         let src_slice = &raw[src_off..src_off + rw * 4];
         let dst_slice = &mut dst_rgba[row * rw * 4..(row + 1) * rw * 4];
-        for (src_px, dst_px) in src_slice
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst_slice.as_chunks_mut::<4>().0)
-        {
-            *dst_px = swizzle_px(*src_px, format);
+        let row_changed = if format == PixelFormat::Abgr8888 {
+            if dst_slice != src_slice {
+                dst_slice.copy_from_slice(src_slice);
+                true
+            } else {
+                false
+            }
+        } else {
+            copy_row_to_layout_checked(src_slice, dst_slice, format, RawPixelLayout::Rgba)
+        };
+        if row_changed {
+            changed = true;
         }
     }
+    Ok(changed)
+}
+
+/// Single-pass direct region crop + pixel swizzle from a `wl_shm` buffer into tightly packed `RGBA8`.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_shm_region_to_rgba(
+    raw: &[u8],
+    full_w: u32,
+    full_h: u32,
+    stride: u32,
+    format: PixelFormat,
+    y_invert: bool,
+    transform: OutputTransform,
+    region: PixelRect,
+    dst_rgba: &mut Vec<u8>,
+) -> Result<(), VideoError> {
+    copy_shm_region_to_rgba_checked(
+        raw, full_w, full_h, stride, format, y_invert, transform, region, dst_rgba,
+    )?;
     Ok(())
 }
 
@@ -145,18 +178,21 @@ pub(crate) fn poll_wayland_once(
             .map_err(|e| VideoError::Wayland(e.to_string()))?;
         return Ok(());
     };
-    let mut pfd = libc::pollfd {
-        fd: guard.connection_fd().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
     let timeout_ms = (slice.as_millis() as i32).clamp(1, 50);
-    // SAFETY: valid single stack pollfd pointing to active Wayland socket.
-    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-        let _ = guard.read();
-    } else {
-        drop(guard);
+    match crate::hud_template::poll_fd_ready(guard.connection_fd().as_raw_fd(), timeout_ms) {
+        Ok(true) => {
+            if let Err(err) = guard.read() {
+                if !matches!(&err, WaylandError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    return Err(VideoError::Wayland(format!("wayland closed: {err}")));
+                }
+            }
+        }
+        Ok(false) => drop(guard),
+        Err(err) => {
+            drop(guard);
+            return Err(VideoError::Wayland(format!("wayland poll failed: {err}")));
+        }
     }
     queue
         .dispatch_pending(state)
@@ -164,13 +200,13 @@ pub(crate) fn poll_wayland_once(
     Ok(())
 }
 
-fn copy_rgba_subrect(
+fn copy_rgba_subrect_checked(
     src: &[u8],
     src_w: u32,
     src_h: u32,
     region: PixelRect,
     dst: &mut Vec<u8>,
-) -> Result<(), VideoError> {
+) -> Result<bool, VideoError> {
     if region.x.saturating_add(region.width) > src_w
         || region.y.saturating_add(region.height) > src_h
     {
@@ -181,27 +217,22 @@ fn copy_rgba_subrect(
     let sw = src_w as usize;
     let rw = region.width as usize;
     let rh = region.height as usize;
-    dst.resize(rw * rh * 4, 0);
+    let needed = rw * rh * 4;
+    let mut changed = dst.len() != needed;
+    if changed {
+        dst.resize(needed, 0);
+    }
     for row in 0..rh {
         let src_off = ((region.y as usize + row) * sw + region.x as usize) * 4;
         let dst_off = row * rw * 4;
-        dst[dst_off..dst_off + rw * 4].copy_from_slice(&src[src_off..src_off + rw * 4]);
+        let s = &src[src_off..src_off + rw * 4];
+        let d = &mut dst[dst_off..dst_off + rw * 4];
+        if d != s {
+            d.copy_from_slice(s);
+            changed = true;
+        }
     }
-    Ok(())
-}
-
-#[inline]
-fn swizzle_px(px: [u8; 4], format: PixelFormat) -> [u8; 4] {
-    match format {
-        PixelFormat::Argb8888 => [px[2], px[1], px[0], px[3]],
-        PixelFormat::Xrgb8888 => [px[2], px[1], px[0], 255],
-        PixelFormat::Abgr8888 => [px[0], px[1], px[2], px[3]],
-        PixelFormat::Xbgr8888 => [px[0], px[1], px[2], 255],
-        PixelFormat::Bgra8888 => [px[1], px[2], px[3], px[0]],
-        PixelFormat::Bgrx8888 => [px[1], px[2], px[3], 255],
-        PixelFormat::Rgba8888 => [px[3], px[2], px[1], px[0]],
-        PixelFormat::Rgbx8888 => [px[3], px[2], px[1], 255],
-    }
+    Ok(changed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -219,36 +250,54 @@ pub(crate) fn grab_wlr_frame(
     region: PixelRect,
     stop_flag: &AtomicBool,
     timeout: Duration,
-    dst_rgba: &mut Vec<u8>,
+    layout: RawPixelLayout,
+    dst_buf: &mut Vec<u8>,
 ) -> Result<FrameGrab, VideoError> {
     state.wlr = Default::default();
-    let frame = mgr.capture_output(i32::from(include_cursor), output, qh, ());
+    let use_region_api = transform == OutputTransform::Normal;
+    let frame = if use_region_api {
+        mgr.capture_output_region(
+            i32::from(include_cursor),
+            output,
+            region.x as i32,
+            region.y as i32,
+            region.width as i32,
+            region.height as i32,
+            qh,
+            (),
+        )
+    } else {
+        mgr.capture_output(i32::from(include_cursor), output, qh, ())
+    };
+    state.wlr.active_frame_id = Some(frame.id());
     conn.flush()
         .map_err(|e| VideoError::Wayland(e.to_string()))?;
 
     let deadline = Instant::now() + timeout.max(Duration::from_millis(250));
     while !state.wlr.buffer_ready && !state.wlr.frame_failed {
         if stop_flag.load(Ordering::Acquire) {
+            state.wlr.active_frame_id = None;
             frame.destroy();
+            let _ = conn.flush();
             return Ok(FrameGrab::Stopped);
         }
         if Instant::now() >= deadline {
+            state.wlr.active_frame_id = None;
             frame.destroy();
+            let _ = conn.flush();
             return Ok(FrameGrab::Unchanged);
         }
         poll_wayland_once(conn, queue, state, Duration::from_millis(15))?;
     }
     if state.wlr.frame_failed {
+        state.wlr.active_frame_id = None;
         frame.destroy();
         return Err(VideoError::Wayland(String::from("wlr screencopy failed")));
     }
-    let wl_fmt = state
-        .wlr
-        .shm_format
-        .ok_or_else(|| VideoError::Wayland(String::from("missing wlr shm format")))?;
-    let fmt = pixel_format_from_wl(wl_fmt)
-        .ok_or_else(|| VideoError::Wayland(format!("unsupported format {wl_fmt:?}")))?;
-    let (w, h, stride) = (state.wlr.width, state.wlr.height, state.wlr.stride);
+    let (fmt, cand) = select_best_wlr_buffer(&state.wlr.buffers).ok_or_else(|| {
+        VideoError::Wayland(format!("unsupported wlr formats {:?}", state.wlr.buffers))
+    })?;
+    let (w, h, stride) = (cand.width, cand.height, cand.stride);
     if shm_buf
         .as_ref()
         .is_none_or(|b| b.width != w || b.height != h || b.stride != stride || b.format != fmt)
@@ -265,29 +314,63 @@ pub(crate) fn grab_wlr_frame(
 
     while !state.wlr.frame_ready && !state.wlr.frame_failed {
         if stop_flag.load(Ordering::Acquire) {
+            state.wlr.active_frame_id = None;
             frame.destroy();
+            let _ = conn.flush();
             return Ok(FrameGrab::Stopped);
         }
         if Instant::now() >= deadline {
+            state.wlr.active_frame_id = None;
             frame.destroy();
+            let _ = conn.flush();
             return Ok(FrameGrab::Unchanged);
         }
         poll_wayland_once(conn, queue, state, Duration::from_millis(15))?;
     }
+    state.wlr.active_frame_id = None;
     frame.destroy();
     if !state.wlr.frame_ready {
         return Err(VideoError::Wayland(String::from("wlr copy failed")));
     }
-    copy_shm_region_to_rgba(
-        mapping_as_slice(&active.mapping),
-        active.width,
-        active.height,
-        active.stride,
-        active.format,
-        state.wlr.y_invert,
-        transform,
-        region,
-        dst_rgba,
-    )?;
-    Ok(FrameGrab::Captured)
+    let had_prev = !dst_buf.is_empty();
+    let eff_region =
+        if use_region_api && active.width == region.width && active.height == region.height {
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: region.width,
+                height: region.height,
+            }
+        } else {
+            region
+        };
+    let changed = if transform == OutputTransform::Normal && !state.wlr.y_invert {
+        copy_shm_region_layout_checked(
+            mapping_as_slice(&active.mapping),
+            active.width,
+            active.height,
+            active.stride,
+            active.format,
+            eff_region,
+            layout,
+            dst_buf,
+        )?
+    } else {
+        copy_shm_region_to_rgba_checked(
+            mapping_as_slice(&active.mapping),
+            active.width,
+            active.height,
+            active.stride,
+            active.format,
+            state.wlr.y_invert,
+            transform,
+            eff_region,
+            dst_buf,
+        )?
+    };
+    Ok(if had_prev && !changed {
+        FrameGrab::Unchanged
+    } else {
+        FrameGrab::Captured
+    })
 }

@@ -141,13 +141,13 @@ pub fn render_detail_modal(
         DetailModal::ItemMetadata(id) => match history.items.iter().find(|it| it.id == *id) {
             Some(item) => {
                 let snippet = match &item.content {
-                    ItemContent::Text { preview, .. } => Some(preview.clone()),
+                    ItemContent::Text { preview, .. } => Some(preview.to_string()),
                     ItemContent::Image { .. } => None,
-                    ItemContent::Video { meta } => Some(meta.file_path.clone()),
+                    ItemContent::Video { meta } => Some(meta.file_path.to_string()),
                 };
                 let thumb = match &item.content {
                     ItemContent::Image { .. } | ItemContent::Video { .. } => {
-                        thumbs.get(&item.content_hash)
+                        thumbs.get(item.content_hash.as_str())
                     }
                     ItemContent::Text { .. } => None,
                 };

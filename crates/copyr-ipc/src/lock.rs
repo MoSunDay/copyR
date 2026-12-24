@@ -1,9 +1,10 @@
 //! Single-instance advisory `flock` lock and XDG runtime Unix socket path resolution.
 
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::protocol::IpcError;
@@ -50,12 +51,51 @@ pub fn ipc_paths_in_dir(dir: &Path) -> IpcPaths {
     }
 }
 
+/// Ensure an IPC runtime directory exists, is not a symlink, is owned by the current UID,
+/// and has private `0700` permissions (never world/group traversable).
+pub(crate) fn ensure_private_ipc_dir(dir: &Path) -> Result<(), IpcError> {
+    // SAFETY: `getuid` is always safe to call on Linux.
+    let my_uid = unsafe { libc::getuid() };
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(IpcError::Io(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "IPC runtime path is not a real directory: {}",
+                        dir.display()
+                    ),
+                )));
+            }
+            if meta.uid() != my_uid {
+                return Err(IpcError::Io(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "IPC runtime directory not owned by uid {my_uid}: {}",
+                        dir.display()
+                    ),
+                )));
+            }
+            if (meta.mode() & 0o077) != 0 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+        Err(err) => Err(IpcError::Io(err)),
+    }
+}
+
 /// Atomically acquire the single-instance process lock via `flock(LOCK_EX | LOCK_NB)`.
 /// Returns `Ok(None)` if another live daemon currently holds the lock.
 /// If acquired and a stale dead socket file remains on disk, it is removed safely.
 pub fn try_acquire_instance_lock(paths: &IpcPaths) -> Result<Option<InstanceLock>, IpcError> {
     if let Some(parent) = paths.lock_path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_ipc_dir(parent)?;
     }
 
     let mut file = OpenOptions::new()
@@ -63,7 +103,9 @@ pub fn try_acquire_instance_lock(paths: &IpcPaths) -> Result<Option<InstanceLock
         .read(true)
         .write(true)
         .truncate(false)
+        .mode(0o600)
         .open(&paths.lock_path)?;
+    let _ = fs::set_permissions(&paths.lock_path, fs::Permissions::from_mode(0o600));
 
     // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for Linux `flock`.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };

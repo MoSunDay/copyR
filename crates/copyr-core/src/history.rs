@@ -7,6 +7,7 @@ use crate::model::{
     HistoryState, ItemContent, ItemSource, PushEffect, PushOutcome, DEFAULT_PREVIEW_CHARS,
     DEFAULT_PREVIEW_LINES,
 };
+use crate::shared_str::SharedStr;
 
 /// Create an empty history snapshot.
 pub fn empty_history() -> HistoryState {
@@ -47,7 +48,14 @@ pub fn push_item(
         .iter()
         .position(|item| item.content_hash == content_hash)
     {
-        return promote_or_update_existing(state, existing_idx, source, policy.move_to_top, now_ms);
+        return promote_or_update_existing(
+            state,
+            existing_idx,
+            &content,
+            source,
+            policy.move_to_top,
+            now_ms,
+        );
     }
 
     let id = state.next_id;
@@ -175,9 +183,14 @@ pub fn edit_text_item(
         return None;
     }
 
-    let new_hash = hash_text(&new_body);
+    let new_hash = SharedStr::from(hash_text(&new_body));
     let (char_count, line_count) = text_metrics(&new_body);
-    let preview = make_text_preview(&new_body, DEFAULT_PREVIEW_CHARS, DEFAULT_PREVIEW_LINES);
+    let preview = SharedStr::from(make_text_preview(
+        &new_body,
+        DEFAULT_PREVIEW_CHARS,
+        DEFAULT_PREVIEW_LINES,
+    ));
+    let shared_body = SharedStr::from(new_body);
 
     let mut inherited_pin = state.items[idx].pinned;
     let mut items = Vec::with_capacity(state.items.len());
@@ -192,7 +205,7 @@ pub fn edit_text_item(
                 id: item.id,
                 content_hash: new_hash.clone(),
                 content: ItemContent::Text {
-                    body: new_body.clone(),
+                    body: shared_body.clone(),
                     preview: preview.clone(),
                     char_count,
                     line_count,
@@ -244,7 +257,7 @@ pub fn referenced_image_hashes(state: &HistoryState) -> BTreeSet<String> {
         .items
         .iter()
         .filter(|item| matches!(item.content, ItemContent::Image { .. }))
-        .map(|item| item.content_hash.clone())
+        .map(|item| item.content_hash.to_string())
         .collect()
 }
 
@@ -259,23 +272,24 @@ pub fn referenced_thumb_hashes(state: &HistoryState) -> BTreeSet<String> {
                 ItemContent::Image { .. } | ItemContent::Video { .. }
             )
         })
-        .map(|item| item.content_hash.clone())
+        .map(|item| item.content_hash.to_string())
         .collect()
 }
 
-fn materialize_draft(draft: ClipboardDraft) -> Option<(String, ItemContent, ItemSource)> {
+fn materialize_draft(draft: ClipboardDraft) -> Option<(SharedStr, ItemContent, ItemSource)> {
     match draft {
-        ClipboardDraft::Text { body, source } => {
-            if body.is_empty() {
-                return None;
-            }
-            let content_hash = hash_text(&body);
+        ClipboardDraft::Text { body, source } if !body.is_empty() => {
+            let content_hash = SharedStr::from(hash_text(&body));
             let (char_count, line_count) = text_metrics(&body);
-            let preview = make_text_preview(&body, DEFAULT_PREVIEW_CHARS, DEFAULT_PREVIEW_LINES);
+            let preview = SharedStr::from(make_text_preview(
+                &body,
+                DEFAULT_PREVIEW_CHARS,
+                DEFAULT_PREVIEW_LINES,
+            ));
             Some((
                 content_hash,
                 ItemContent::Text {
-                    body,
+                    body: SharedStr::from(body),
                     preview,
                     char_count,
                     line_count,
@@ -287,34 +301,37 @@ fn materialize_draft(draft: ClipboardDraft) -> Option<(String, ItemContent, Item
             content_hash,
             meta,
             source,
-        } => {
-            if content_hash.is_empty() || meta.byte_len == 0 || meta.width == 0 || meta.height == 0
-            {
-                return None;
-            }
-            Some((content_hash, ItemContent::Image { meta }, source))
+        } if !content_hash.is_empty() && meta.byte_len > 0 && meta.width > 0 && meta.height > 0 => {
+            Some((
+                SharedStr::from(content_hash),
+                ItemContent::Image { meta },
+                source,
+            ))
         }
         ClipboardDraft::Video {
             content_hash,
             meta,
             source,
-        } => {
-            if content_hash.is_empty()
-                || meta.byte_len == 0
-                || meta.width == 0
-                || meta.height == 0
-                || meta.file_path.trim().is_empty()
-            {
-                return None;
-            }
-            Some((content_hash, ItemContent::Video { meta }, source))
+        } if !content_hash.is_empty()
+            && meta.byte_len > 0
+            && meta.width > 0
+            && meta.height > 0
+            && !meta.file_path.trim().is_empty() =>
+        {
+            Some((
+                SharedStr::from(content_hash),
+                ItemContent::Video { meta },
+                source,
+            ))
         }
+        _ => None,
     }
 }
 
 fn promote_or_update_existing(
     state: &HistoryState,
     existing_idx: usize,
+    incoming_content: &ItemContent,
     incoming_source: ItemSource,
     should_move_to_top: bool,
     now_ms: u64,
@@ -329,7 +346,12 @@ fn promote_or_update_existing(
     ) {
         item.source = incoming_source;
     }
-
+    if matches!(
+        (&item.content, incoming_content),
+        (ItemContent::Video { .. }, ItemContent::Video { .. })
+    ) {
+        item.content = incoming_content.clone();
+    }
     if should_move_to_top {
         items.insert(0, item);
         PushOutcome {

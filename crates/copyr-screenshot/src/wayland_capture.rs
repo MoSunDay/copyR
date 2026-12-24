@@ -10,8 +10,8 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Z
 
 use crate::capture_state::{finalize_output_info, CaptureState, RawOutput};
 use crate::frame::{
-    apply_output_transform, convert_shm_to_rgba, pixel_format_from_wl, pixel_format_to_wl,
-    select_best_shm_format, CaptureProtocol, CapturedFrame, OutputInfo, ScreenshotError,
+    apply_output_transform_owned, convert_shm_to_rgba, pixel_format_to_wl, select_best_shm_format,
+    select_best_wlr_buffer, CaptureProtocol, CapturedFrame, OutputInfo, ScreenshotError,
 };
 use crate::shm::{create_shm_mapping, create_wl_shm_buffer, mapping_as_slice};
 
@@ -233,7 +233,7 @@ fn capture_via_ext(
             false,
         )?;
         let (final_w, final_h, final_rgba) =
-            apply_output_transform(&raw_rgba, width, height, state.ext.frame_transform);
+            apply_output_transform_owned(raw_rgba, width, height, state.ext.frame_transform);
         Ok(CapturedFrame {
             output: info,
             width: final_w,
@@ -288,15 +288,12 @@ fn capture_via_wlr(
         )));
     }
 
-    let wl_fmt = state
-        .wlr
-        .shm_format
-        .ok_or_else(|| ScreenshotError::UnsupportedFormat(String::from("missing shm format")))?;
-    let fmt = pixel_format_from_wl(wl_fmt)
-        .ok_or_else(|| ScreenshotError::UnsupportedFormat(format!("{wl_fmt:?}")))?;
-    let width = state.wlr.width;
-    let height = state.wlr.height;
-    let stride = state.wlr.stride;
+    let (fmt, cand) = select_best_wlr_buffer(&state.wlr.buffers)
+        .ok_or_else(|| ScreenshotError::UnsupportedFormat(format!("{:?}", state.wlr.buffers)))?;
+    let wl_fmt = cand.format;
+    let width = cand.width;
+    let height = cand.height;
+    let stride = cand.stride;
     let size = (stride as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| ScreenshotError::InvalidBuffer(String::from("size overflow")))?;
@@ -332,7 +329,7 @@ fn capture_via_wlr(
             state.wlr.y_invert,
         )?;
         let (final_w, final_h, final_rgba) =
-            apply_output_transform(&raw_rgba, width, height, info.transform);
+            apply_output_transform_owned(raw_rgba, width, height, info.transform);
         Ok(CapturedFrame {
             output: info,
             width: final_w,

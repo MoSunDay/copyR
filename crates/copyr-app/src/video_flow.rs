@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
+use copyr_clipboard::{clipboard_client, make_file_uri_payload, set_clipboard_payload_via};
 use copyr_ipc::IpcResponse;
 use copyr_ui::update_sni_recording_state;
 use copyr_video::{
@@ -13,11 +14,13 @@ use copyr_video::{
     RecordingController, RecordingOutcome, VideoCaptureMode,
 };
 
-use crate::daemon_state::{policy_from_config, DaemonState};
+use crate::daemon_state::{
+    arm_video_self_suppression, notify_main_window_redraw, policy_from_config, DaemonState,
+};
 use crate::screenshot_flow::{now_epoch_ms, overlay_options_from_config};
 pub use crate::video_commit::{
-    build_record_options, commit_recorded_video, format_recorded_summary, open_video_item_xdg,
-    run_standalone_record, VideoCommitResult,
+    build_record_options, commit_recorded_video, commit_recorded_video_with_db,
+    format_recorded_summary, open_video_item_xdg, run_standalone_record, VideoCommitResult,
 };
 
 /// Request parameters overriding persisted `[video]` defaults for one recording session.
@@ -81,6 +84,7 @@ pub fn start_or_toggle_daemon_recording(
         if let Some(sni) = st.sni_handle.as_ref() {
             update_sni_recording_state(sni, true);
         }
+        notify_main_window_redraw(&st);
     }
 
     let shared_bg = Arc::clone(shared);
@@ -186,35 +190,65 @@ fn finalize_daemon_video(
     shared: &Arc<Mutex<DaemonState>>,
     video: RecordedVideo,
 ) -> Result<String, String> {
-    let mut st = shared
-        .lock()
-        .map_err(|_| String::from("daemon lock poisoned"))?;
-    st.active_recording = None;
-    if let Some(sni) = st.sni_handle.as_ref() {
-        update_sni_recording_state(sni, false);
+    let (summary, clip_publish) = {
+        let mut st = shared
+            .lock()
+            .map_err(|_| String::from("daemon lock poisoned"))?;
+        st.active_recording = None;
+        if let Some(sni) = st.sni_handle.as_ref() {
+            update_sni_recording_state(sni, false);
+        }
+        let paths = st.store_paths.clone();
+        let history = Arc::clone(&st.history);
+        let pipeline = st.pipeline.clone();
+        let policy = policy_from_config(&st.config);
+        let pcfg = st.pipeline_cfg;
+        let vcfg = st.config.video.clone();
+        let now = now_epoch_ms();
+        let committed = commit_recorded_video_with_db(
+            video,
+            &paths,
+            st.db.as_mut(),
+            &history,
+            &pipeline,
+            &policy,
+            &pcfg,
+            None,
+            &vcfg,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        if committed.item_id.is_some() {
+            st.history = Arc::new(committed.history.clone());
+            st.history_rev = st.history_rev.wrapping_add(1);
+            st.cursor_idx = 0;
+        }
+        notify_main_window_redraw(&st);
+        st.pipeline = committed.pipeline.clone();
+        let publish = if vcfg.copy_to_clipboard {
+            let path_str = committed.file_path.to_string_lossy().into_owned();
+            st.pipeline = arm_video_self_suppression(
+                &st.pipeline,
+                &committed.content_hash,
+                &path_str,
+                now,
+                pcfg.self_suppress_ms,
+            );
+            st.clip_handle.as_ref().map(clipboard_client).map(|c| {
+                (
+                    c,
+                    make_file_uri_payload(path_str, committed.content_hash.clone()),
+                )
+            })
+        } else {
+            None
+        };
+        (format_recorded_summary(&committed), publish)
+    };
+    if let Some((client, payload)) = clip_publish {
+        set_clipboard_payload_via(&client, payload).map_err(|e| e.to_string())?;
     }
-    let paths = st.store_paths.clone();
-    let history = st.history.clone();
-    let pipeline = st.pipeline.clone();
-    let policy = policy_from_config(&st.config);
-    let pcfg = st.pipeline_cfg;
-    let vcfg = st.config.video.clone();
-    let committed = commit_recorded_video(
-        video,
-        &paths,
-        &history,
-        &pipeline,
-        &policy,
-        &pcfg,
-        st.clip_handle.as_ref(),
-        &vcfg,
-        now_epoch_ms(),
-    )
-    .map_err(|e| e.to_string())?;
-    st.history = committed.history.clone();
-    st.pipeline = committed.pipeline.clone();
-    st.cursor_idx = 0;
-    Ok(format_recorded_summary(&committed))
+    Ok(summary)
 }
 
 fn clear_daemon_recording_state(shared: &Arc<Mutex<DaemonState>>) {
@@ -223,6 +257,7 @@ fn clear_daemon_recording_state(shared: &Arc<Mutex<DaemonState>>) {
         if let Some(sni) = st.sni_handle.as_ref() {
             update_sni_recording_state(sni, false);
         }
+        notify_main_window_redraw(&st);
     }
 }
 

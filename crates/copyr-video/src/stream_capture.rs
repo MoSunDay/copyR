@@ -1,10 +1,10 @@
 //! Persistent pure-Wayland continuous frame grabber (`ext_image_copy_capture_v1` / `wlr`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use copyr_screenshot::{
-    mapping_as_slice, select_best_shm_format, CaptureProtocol, OutputInfo, PixelRect,
+    select_best_shm_format, CaptureProtocol, OutputInfo, PixelFormat, PixelRect,
 };
 use wayland_client::protocol::{wl_output, wl_shm};
 use wayland_client::{Connection, EventQueue};
@@ -15,12 +15,14 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
 };
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
-use crate::model::VideoError;
+use crate::model::{LogicalRegion, VideoError};
 use crate::stream_crop::{
-    alloc_reusable_shm, copy_shm_region_to_rgba, destroy_reusable_shm, grab_wlr_frame,
-    poll_wayland_once, ReusableShmBuffer,
+    alloc_reusable_shm, destroy_reusable_shm, grab_wlr_frame, ReusableShmBuffer,
 };
-use crate::stream_dispatch::{finalize_stream_output, RawStreamOutput, StreamState};
+use crate::stream_damage::RawPixelLayout;
+use crate::stream_dispatch::{finalize_stream_output, StreamState};
+use crate::stream_ext::grab_ext_frame;
+use crate::stream_state::pick_stream_output;
 
 /// Outcome of a single non-blocking poll-bounded frame grab attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +38,7 @@ enum CaptureBackend {
         session: ExtImageCopyCaptureSessionV1,
         pending_frame: Option<ExtImageCopyCaptureFrameV1>,
         shm_buf: ReusableShmBuffer,
+        shm_initialized: bool,
         constraints_rev: u64,
     },
     Wlr {
@@ -61,6 +64,15 @@ pub struct WaylandFrameStream {
 pub fn open_frame_stream(
     output_name: Option<&str>,
     include_cursor: bool,
+) -> Result<WaylandFrameStream, VideoError> {
+    open_frame_stream_for_region(output_name, include_cursor, None)
+}
+
+/// Open a persistent frame stream, optionally resolving the output containing `region_hint`.
+pub fn open_frame_stream_for_region(
+    output_name: Option<&str>,
+    include_cursor: bool,
+    region_hint: Option<LogicalRegion>,
 ) -> Result<WaylandFrameStream, VideoError> {
     let conn = Connection::connect_to_env().map_err(|e| VideoError::Wayland(e.to_string()))?;
     let mut queue: EventQueue<StreamState> = conn.new_event_queue();
@@ -92,7 +104,7 @@ pub fn open_frame_stream(
         .shm
         .clone()
         .ok_or_else(|| VideoError::Wayland(String::from("missing wl_shm")))?;
-    let target = pick_stream_output(&state, output_name)?.clone();
+    let target = pick_stream_output(&state, output_name, region_hint)?.clone();
     let output_info = finalize_stream_output(&target);
 
     if let (Some(cap_mgr), Some(src_mgr)) =
@@ -128,6 +140,7 @@ pub fn open_frame_stream(
                         session,
                         pending_frame: None,
                         shm_buf,
+                        shm_initialized: false,
                         constraints_rev: rev,
                     },
                 });
@@ -159,6 +172,14 @@ pub fn open_frame_stream(
     )))
 }
 
+/// Query the Wayland SHM pixel format when known ahead of the first frame (`ext` backend).
+pub fn stream_shm_format(stream: &WaylandFrameStream) -> Option<PixelFormat> {
+    match &stream.backend {
+        CaptureBackend::Ext { shm_buf, .. } => Some(shm_buf.format),
+        CaptureBackend::Wlr { shm_buf, .. } => shm_buf.as_ref().map(|b| b.format),
+    }
+}
+
 /// Capture one cropped `RGBA8` frame into `dst_rgba`, bounding wait by `timeout` and `stop_flag`.
 pub fn capture_next_region_frame(
     stream: &mut WaylandFrameStream,
@@ -166,6 +187,25 @@ pub fn capture_next_region_frame(
     stop_flag: &AtomicBool,
     timeout: Duration,
     dst_rgba: &mut Vec<u8>,
+) -> Result<FrameGrab, VideoError> {
+    capture_next_region_frame_layout(
+        stream,
+        region,
+        stop_flag,
+        timeout,
+        RawPixelLayout::Rgba,
+        dst_rgba,
+    )
+}
+
+/// Capture one cropped frame in `layout` (`Rgba` or native zero-swizzle `Bgrx`/`Bgra`).
+pub fn capture_next_region_frame_layout(
+    stream: &mut WaylandFrameStream,
+    region: PixelRect,
+    stop_flag: &AtomicBool,
+    timeout: Duration,
+    layout: RawPixelLayout,
+    dst_buf: &mut Vec<u8>,
 ) -> Result<FrameGrab, VideoError> {
     if stop_flag.load(Ordering::Acquire) {
         return Ok(FrameGrab::Stopped);
@@ -176,6 +216,7 @@ pub fn capture_next_region_frame(
             session,
             pending_frame,
             shm_buf,
+            shm_initialized,
             constraints_rev,
             ..
         } => grab_ext_frame(
@@ -186,12 +227,14 @@ pub fn capture_next_region_frame(
             session,
             pending_frame,
             shm_buf,
+            shm_initialized,
             constraints_rev,
             &qh,
             region,
             stop_flag,
             timeout,
-            dst_rgba,
+            layout,
+            dst_buf,
         ),
         CaptureBackend::Wlr {
             mgr,
@@ -212,7 +255,8 @@ pub fn capture_next_region_frame(
             region,
             stop_flag,
             timeout,
-            dst_rgba,
+            layout,
+            dst_buf,
         ),
     }
 }
@@ -241,113 +285,4 @@ pub fn close_frame_stream(stream: WaylandFrameStream) {
         }
     }
     let _ = stream.conn.flush();
-}
-
-#[allow(clippy::too_many_arguments)]
-fn grab_ext_frame(
-    conn: &Connection,
-    queue: &mut EventQueue<StreamState>,
-    state: &mut StreamState,
-    shm: &wl_shm::WlShm,
-    session: &ExtImageCopyCaptureSessionV1,
-    pending_frame: &mut Option<ExtImageCopyCaptureFrameV1>,
-    shm_buf: &mut ReusableShmBuffer,
-    constraints_rev: &mut u64,
-    qh: &wayland_client::QueueHandle<StreamState>,
-    region: PixelRect,
-    stop_flag: &AtomicBool,
-    timeout: Duration,
-    dst_rgba: &mut Vec<u8>,
-) -> Result<FrameGrab, VideoError> {
-    if state.ext.stopped {
-        return Err(VideoError::Wayland(String::from(
-            "ext capture session stopped",
-        )));
-    }
-    if state.ext.constraints_revision != *constraints_rev {
-        if let Some(fmt) = select_best_shm_format(&state.ext.shm_formats) {
-            if let Some(old) = pending_frame.take() {
-                old.destroy();
-            }
-            let stride = state.ext.width.saturating_mul(4);
-            let next_buf =
-                alloc_reusable_shm(shm, state.ext.width, state.ext.height, stride, fmt, qh)?;
-            destroy_reusable_shm(std::mem::replace(shm_buf, next_buf));
-            *constraints_rev = state.ext.constraints_revision;
-        }
-    }
-    if pending_frame.is_none() {
-        state.ext.frame_ready = false;
-        state.ext.frame_failed = None;
-        let frame = session.create_frame(qh, ());
-        frame.attach_buffer(&shm_buf.buffer);
-        frame.damage_buffer(0, 0, shm_buf.width as i32, shm_buf.height as i32);
-        frame.capture();
-        conn.flush()
-            .map_err(|e| VideoError::Wayland(e.to_string()))?;
-        *pending_frame = Some(frame);
-    }
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        let _ = queue.dispatch_pending(state);
-        if state.ext.frame_ready {
-            if let Some(f) = pending_frame.take() {
-                f.destroy();
-            }
-            copy_shm_region_to_rgba(
-                mapping_as_slice(&shm_buf.mapping),
-                shm_buf.width,
-                shm_buf.height,
-                shm_buf.stride,
-                shm_buf.format,
-                false,
-                state.ext.frame_transform,
-                region,
-                dst_rgba,
-            )?;
-            return Ok(FrameGrab::Captured);
-        }
-        if let Some(reason) = state.ext.frame_failed.take() {
-            if let Some(f) = pending_frame.take() {
-                f.destroy();
-            }
-            return Err(VideoError::Wayland(format!("ext frame failed: {reason}")));
-        }
-        if state.ext.stopped || stop_flag.load(Ordering::Acquire) {
-            if let Some(f) = pending_frame.take() {
-                f.destroy();
-            }
-            return Ok(FrameGrab::Stopped);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(FrameGrab::Unchanged);
-        }
-        poll_wayland_once(
-            conn,
-            queue,
-            state,
-            (deadline - now).min(Duration::from_millis(15)),
-        )?;
-    }
-}
-
-fn pick_stream_output<'a>(
-    state: &'a StreamState,
-    output_name: Option<&str>,
-) -> Result<&'a RawStreamOutput, VideoError> {
-    if let Some(wanted) = output_name {
-        return state
-            .output_order
-            .iter()
-            .filter_map(|id| state.outputs.get(id))
-            .find(|o| o.name == wanted)
-            .ok_or_else(|| VideoError::Wayland(format!("output not found: {wanted}")));
-    }
-    state
-        .output_order
-        .first()
-        .and_then(|id| state.outputs.get(id))
-        .ok_or_else(|| VideoError::Wayland(String::from("no Wayland outputs available")))
 }

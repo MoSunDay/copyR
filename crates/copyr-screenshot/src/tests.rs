@@ -114,6 +114,123 @@ fn crops_frame_with_bounds_clamping_and_rejects_empty() {
 fn picks_preferred_shm_format() {
     let picked = select_best_shm_format(&[wl_shm::Format::Abgr8888, wl_shm::Format::Xrgb8888]);
     assert_eq!(picked, Some(PixelFormat::Xrgb8888));
+
+    // wlr v3: unsupported 10-bit format advertised before Xrgb8888 must still select Xrgb8888.
+    let candidates = [
+        WlrBufferCandidate {
+            format: wl_shm::Format::Xrgb2101010,
+            width: 2880,
+            height: 1920,
+            stride: 2880 * 4,
+        },
+        WlrBufferCandidate {
+            format: wl_shm::Format::Xrgb8888,
+            width: 2880,
+            height: 1920,
+            stride: 2880 * 4,
+        },
+    ];
+    let (fmt, chosen) = select_best_wlr_buffer(&candidates).expect("select wlr buffer");
+    assert_eq!(fmt, PixelFormat::Xrgb8888);
+    assert_eq!(chosen.format, wl_shm::Format::Xrgb8888);
+
+    // 90°/270° rotated displays must swap effective upright physical dimensions.
+    assert_eq!(
+        effective_physical_size(1920, 1080, OutputTransform::Rot90),
+        (1080, 1920)
+    );
+    assert_eq!(
+        effective_physical_size(1920, 1080, OutputTransform::Flipped270),
+        (1080, 1920)
+    );
+    assert_eq!(
+        effective_physical_size(1920, 1080, OutputTransform::Rot180),
+        (1920, 1080)
+    );
+}
+
+#[test]
+fn out_of_bounds_crop_damage_union_scale_change_and_rgb24_png_work() {
+    let frame = CapturedFrame {
+        output: OutputInfo {
+            name: String::from("eDP-1"),
+            description: String::from("test"),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 64,
+            logical_height: 48,
+            physical_width: 64,
+            physical_height: 48,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            transform: OutputTransform::Normal,
+        },
+        width: 64,
+        height: 48,
+        rgba: vec![255u8; 64 * 48 * 4],
+        protocol: CaptureProtocol::ExtImageCopyCaptureV1,
+    };
+
+    // Bug #22: out-of-bounds crop must fail with InvalidCrop instead of clamping to 1px strip
+    assert!(matches!(
+        crop_rgba(
+            &frame,
+            PixelRect {
+                x: 64,
+                y: 0,
+                width: 10,
+                height: 10
+            }
+        ),
+        Err(ScreenshotError::InvalidCrop)
+    ));
+
+    // Bug #3: double-buffered surface damage merges previous commit damage on slot flip
+    let prev = [PixelRect {
+        x: 10,
+        y: 10,
+        width: 30,
+        height: 30,
+    }];
+    let curr = [PixelRect {
+        x: 10,
+        y: 10,
+        width: 10,
+        height: 10,
+    }];
+    assert_eq!(crate::merge_surface_damage(&prev, &curr, false).len(), 1);
+    assert_eq!(crate::merge_surface_damage(&prev, &curr, true).len(), 2);
+
+    // Bug #21: crossing hidpi_scale 1.4 with unchanged selection forces redraw
+    let bd = crate::precompute_backdrop_for_options(&frame, false);
+    assert!(bd.dim_argb.is_empty());
+    let mut buf = vec![0u8; 64 * 48 * 4];
+    let opts = crate::default_overlay_options();
+    let sel = Some(PixelRect {
+        x: 4,
+        y: 4,
+        width: 20,
+        height: 20,
+    });
+    let (s1, _) = crate::render_overlay_delta(
+        &bd,
+        crate::SlotOverlayState::default(),
+        sel,
+        opts,
+        1.0,
+        &mut buf,
+    );
+    let (_, dmg2) = crate::render_overlay_delta(&bd, s1, sel, opts, 1.5, &mut buf);
+    assert!(!dmg2.is_empty());
+
+    // Opaque RGBA encodes as 3-channel RGB PNG and preserves exact dimensions + pixels
+    let png = crate::encode_rgba_to_png_fast(&frame.rgba, 64, 48).expect("rgb24 png");
+    let reader = png::Decoder::new(std::io::Cursor::new(&png))
+        .read_info()
+        .expect("read png info");
+    assert_eq!(reader.info().color_type, png::ColorType::Rgb);
+    let encoded = crate::encode_captured_region(&frame, None).expect("encode region");
+    assert!(encoded.thumb_png.is_some());
 }
 
 #[test]

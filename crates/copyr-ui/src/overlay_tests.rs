@@ -338,8 +338,8 @@ fn video_card_f7_preview_context_menu_and_record_toolbar_render_cleanly() {
         frame_count: 420,
         fps: 30,
         byte_len: 1_850_000,
-        mime: String::from("video/mp4"),
-        file_path: String::from("/home/m/Videos/copyr-video-20261223-224800.mp4"),
+        mime: copyr_core::SharedStr::from("video/mp4"),
+        file_path: copyr_core::SharedStr::from("/home/m/Videos/copyr-video-20261223-224800.mp4"),
     };
     let h = push_item(
         &empty_history(),

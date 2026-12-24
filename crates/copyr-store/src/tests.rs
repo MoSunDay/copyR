@@ -230,8 +230,8 @@ fn migrates_legacy_v1_db_and_persists_video_with_poster_thumb_gc() {
         frame_count: 75,
         fps: 30,
         byte_len: 123_456,
-        mime: String::from("video/mp4"),
-        file_path: String::from("/tmp/demo-video.mp4"),
+        mime: copyr_core::SharedStr::from("video/mp4"),
+        file_path: copyr_core::SharedStr::from("/tmp/demo-video.mp4"),
     };
     let next = push_item(
         &loaded,
@@ -252,6 +252,27 @@ fn migrates_legacy_v1_db_and_persists_video_with_poster_thumb_gc() {
         reloaded.items[0].content,
         ItemContent::Video { .. }
     ));
+
+    // Verify single-connection open_history_db + store_image_blob_with_thumb
+    let (mut db, opened) = crate::open_history_db(&paths).expect("single-conn open");
+    assert_eq!(opened, next);
+    let thumb_hash = copyr_core::hash_image_png(&poster);
+    let dims = crate::store_image_blob_with_thumb(&paths, &thumb_hash, &poster, &poster, 16, 16)
+        .expect("store prebuilt thumb");
+    assert_eq!(dims, (16, 16));
+    assert_eq!(
+        load_thumbnail_bytes(&paths, &thumb_hash).expect("load prebuilt thumb"),
+        poster
+    );
+    let synced = push_item(
+        &opened,
+        text_draft("after-single-conn", ItemSource::Clipboard),
+        &default_history_policy(),
+        600,
+    )
+    .state;
+    crate::sync_history_incremental(&mut db, &paths, &opened, &synced).expect("inc sync");
+    assert_eq!(load_history(&paths).expect("reload after sync"), synced);
 
     let _ = fs::remove_dir_all(&root);
 }

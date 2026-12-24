@@ -27,11 +27,11 @@ pub(crate) fn reduce_key_press(
         }
         return (state, None);
     }
-    if state.context_menu.is_some()
+    // Bug #23: dismiss open context menu on any keyboard input so it never floats over mutated rows.
+    if state.context_menu.take().is_some()
         && modifiers_empty(shortcut.modifiers)
         && shortcut.key == KeyCode::Esc
     {
-        state.context_menu = None;
         return (state, None);
     }
 
@@ -50,7 +50,10 @@ pub(crate) fn reduce_key_press(
 
     match resolve_app_action(shortcut, typed_char, mode, table) {
         DispatchResult::ClearFilter => {
+            // Bug #3: exit search focus when clearing filter so keyboard-only users can use 1..9/list shortcuts.
             state.filter_query.clear();
+            state.filter_focused = false;
+            state.multi_selected_ids.clear();
             state.selected_pos = 0;
             state.scroll_y = 0.0;
             state.preview_scroll_y = 0.0;
@@ -59,6 +62,7 @@ pub(crate) fn reduce_key_press(
         DispatchResult::StartTypeToSearch(ch) => {
             state.filter_focused = true;
             state.filter_query.push(ch);
+            state.multi_selected_ids.clear();
             state.selected_pos = 0;
             state.scroll_y = 0.0;
             state.preview_scroll_y = 0.0;
@@ -78,14 +82,19 @@ pub(crate) fn reduce_key_press(
 }
 
 fn handle_text_input(state: &mut MainViewState, shortcut: Shortcut, typed_char: Option<char>) {
+    let has_cmd_mod =
+        shortcut.modifiers.ctrl || shortcut.modifiers.alt || shortcut.modifiers.super_key;
     if is_inline_editing(state) {
         if modifiers_empty(shortcut.modifiers) && shortcut.key == KeyCode::Backspace {
             state.edit_buffer.pop();
         } else if modifiers_empty(shortcut.modifiers) && shortcut.key == KeyCode::Enter {
             state.edit_buffer.push('\n');
-        } else if let Some(ch) = typed_char {
-            if !ch.is_control() {
-                state.edit_buffer.push(ch);
+        } else if !has_cmd_mod {
+            // Bug #13: ignore Alt/Super/Ctrl chords so they never insert stray characters.
+            if let Some(ch) = typed_char {
+                if !ch.is_control() {
+                    state.edit_buffer.push(ch);
+                }
             }
         }
         return;
@@ -94,15 +103,22 @@ fn handle_text_input(state: &mut MainViewState, shortcut: Shortcut, typed_char: 
     if state.filter_focused {
         if modifiers_empty(shortcut.modifiers) && shortcut.key == KeyCode::Backspace {
             state.filter_query.pop();
+            if state.filter_query.is_empty() {
+                state.filter_focused = false;
+            }
+            state.multi_selected_ids.clear();
             state.selected_pos = 0;
             state.scroll_y = 0.0;
             state.preview_scroll_y = 0.0;
-        } else if let Some(ch) = typed_char {
-            if !ch.is_control() {
-                state.filter_query.push(ch);
-                state.selected_pos = 0;
-                state.scroll_y = 0.0;
-                state.preview_scroll_y = 0.0;
+        } else if !has_cmd_mod {
+            if let Some(ch) = typed_char {
+                if !ch.is_control() {
+                    state.filter_query.push(ch);
+                    state.multi_selected_ids.clear();
+                    state.selected_pos = 0;
+                    state.scroll_y = 0.0;
+                    state.preview_scroll_y = 0.0;
+                }
             }
         }
     }
@@ -145,10 +161,17 @@ fn dispatch_app_action(
 ) -> (MainViewState, Option<MainCommand>) {
     let filtered = visible_items(&state, history);
     let current_id = filtered.get(state.selected_pos).map(|(_, item)| item.id);
-    let selected_ids = if state.multi_selected_ids.is_empty() {
+    // Intersect multi-selection with currently visible items so hidden/deleted IDs are never targeted.
+    let visible_selected: Vec<u64> = state
+        .multi_selected_ids
+        .iter()
+        .copied()
+        .filter(|id| filtered.iter().any(|(_, it)| it.id == *id))
+        .collect();
+    let selected_ids: Vec<u64> = if visible_selected.is_empty() {
         current_id.into_iter().collect()
     } else {
-        state.multi_selected_ids.clone()
+        visible_selected
     };
 
     match action {
@@ -174,6 +197,7 @@ fn dispatch_app_action(
         }
         AppAction::PasteSelectedItems => (state, Some(MainCommand::PasteClipboardAsNewItem)),
         AppAction::DeleteItem => {
+            state.multi_selected_ids.clear();
             let cmd = (!selected_ids.is_empty()).then_some(MainCommand::DeleteItems(selected_ids));
             (state, cmd)
         }
@@ -237,8 +261,10 @@ pub(crate) fn enter_row_editor(
             state.context_menu = None;
             state.creating_new_item = false;
             state.editing_item_id = Some(item.id);
-            state.edit_buffer = body.clone();
+            state.edit_buffer = body.to_string();
             state.filter_focused = false;
+            // Bug #13: scroll bottom-row F2 inline editor cleanly into view.
+            ensure_selected_visible(&mut state, filtered);
         }
     }
     state
@@ -269,7 +295,15 @@ pub(crate) fn max_scroll_for_viewport(
     state: &MainViewState,
     filtered: &[(usize, &ClipboardItem)],
 ) -> f32 {
-    (total_list_height(filtered) - viewport_list_height(state)).max(0.0)
+    // Bug #24: account for inline editor extra height so bottom-row F2 / Ctrl+N editor is scrollable.
+    let editor_extra = if state.creating_new_item {
+        142.0
+    } else if state.editing_item_id.is_some() {
+        72.0
+    } else {
+        0.0
+    };
+    (total_list_height(filtered) + editor_extra - viewport_list_height(state)).max(0.0)
 }
 
 fn viewport_list_height(state: &MainViewState) -> f32 {
@@ -281,13 +315,22 @@ fn viewport_list_height(state: &MainViewState) -> f32 {
     }
 }
 
-fn ensure_selected_visible(state: &mut MainViewState, filtered: &[(usize, &ClipboardItem)]) {
+pub(crate) fn ensure_selected_visible(
+    state: &mut MainViewState,
+    filtered: &[(usize, &ClipboardItem)],
+) {
     let Some((_, item)) = filtered.get(state.selected_pos) else {
         state.scroll_y = 0.0;
         return;
     };
-    let top = row_top_offset(filtered, state.selected_pos);
-    let bottom = top + row_height_for_item(item);
+    let top = row_top_offset(filtered, state.selected_pos)
+        + if state.creating_new_item { 142.0 } else { 0.0 };
+    let row_h = if state.editing_item_id == Some(item.id) {
+        row_height_for_item(item).max(136.0)
+    } else {
+        row_height_for_item(item)
+    };
+    let bottom = top + row_h;
     let view_h = viewport_list_height(state);
     if top < state.scroll_y {
         state.scroll_y = top;

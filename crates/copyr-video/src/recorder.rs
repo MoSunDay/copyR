@@ -10,19 +10,22 @@ use copyr_screenshot::{
     capture_output_frame, encode_rgba_to_png_fast, select_region_on_frame, PixelRect,
 };
 
-use crate::control::RecordingController;
 pub use crate::control::{cfr_frames_due, try_acquire_recording_slot, RecordingOutcome};
+use crate::control::{effective_output_scale, RecordingController};
 use crate::encoder::{
-    abort_video_encoder, finish_video_encoder, open_video_encoder, push_encoder_rgba_frame,
+    abort_video_encoder, detect_available_encoder, finish_video_encoder,
+    open_video_encoder_with_layout, push_encoder_duplicate_frame, push_encoder_rgba_frame,
 };
 use crate::hud::spawn_recording_hud;
 use crate::model::{
-    align_rect_even, choose_hud_anchor, logical_region_to_physical, RecordedVideo, RecordingStatus,
-    VideoCaptureMode, VideoError, VideoRecordOptions,
+    align_rect_even, choose_hud_anchor, downsample_poster_rgba, logical_region_to_physical,
+    RecordedVideo, RecordingStatus, VideoCaptureMode, VideoError, VideoRecordOptions,
 };
 use crate::stream_capture::{
-    capture_next_region_frame, close_frame_stream, open_frame_stream, FrameGrab,
+    capture_next_region_frame_layout, close_frame_stream, open_frame_stream,
+    open_frame_stream_for_region, stream_shm_format, FrameGrab,
 };
+use crate::stream_damage::{normalize_poster_to_rgba, preferred_raw_layout};
 
 /// Live control handle for an active background screen video recording session.
 pub struct RecordingSessionHandle {
@@ -64,7 +67,11 @@ pub fn start_video_recording(
             )
         }
         VideoCaptureMode::FixedRegion(logical) => {
-            let s = open_frame_stream(options.output_name.as_deref(), options.include_cursor)?;
+            let s = open_frame_stream_for_region(
+                options.output_name.as_deref(),
+                options.include_cursor,
+                Some(logical),
+            )?;
             let info = s.output_info.clone();
             close_frame_stream(s);
             let rect = logical_region_to_physical(logical, &info)?;
@@ -234,13 +241,19 @@ fn run_recording_worker(
             return;
         }
     };
-    let mut encoder = match open_video_encoder(
+    let raw_layout = preferred_raw_layout(
+        stream_shm_format(&stream),
+        detect_available_encoder(encoder_pref),
+        stream.output_info.transform,
+    );
+    let mut encoder = match open_video_encoder_with_layout(
         &output_path,
         region.width,
         region.height,
         fps,
         crf,
         encoder_pref,
+        raw_layout,
     ) {
         Ok(enc) => enc,
         Err(err) => {
@@ -252,18 +265,20 @@ fn run_recording_worker(
 
     let started = Instant::now();
     let hud_done = Arc::new(AtomicBool::new(false));
+    let (scale_x, scale_y) = effective_output_scale(output_w, output_h, &stream.output_info);
     let hud_join = if show_hud {
-        let anchor = choose_hud_anchor(region, output_w, output_h);
-        spawn_recording_hud(
-            stream.output_info.name.clone(),
-            anchor,
-            region.width,
-            region.height,
-            started,
-            Arc::clone(&stop_flag),
-            Arc::clone(&cancel_flag),
-            Arc::clone(&hud_done),
-        )
+        choose_hud_anchor(region, output_w, output_h, scale_x, scale_y).and_then(|anchor| {
+            spawn_recording_hud(
+                stream.output_info.name.clone(),
+                anchor,
+                region.width,
+                region.height,
+                started,
+                Arc::clone(&stop_flag),
+                Arc::clone(&cancel_flag),
+                Arc::clone(&hud_done),
+            )
+        })
     } else {
         None
     };
@@ -273,14 +288,14 @@ fn run_recording_worker(
     let frame_period = Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)));
     let max_dur = Duration::from_secs(max_secs);
     let mut rgba_buf = Vec::new();
-    let mut first_frame_rgba: Option<Vec<u8>> = None;
+    let mut poster_png: Option<Vec<u8>> = None;
     let mut emitted = 0u32;
     let mut fatal_err: Option<VideoError> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
         let now_elapsed = started.elapsed();
         elapsed_ms.store(now_elapsed.as_millis() as u64, Ordering::Relaxed);
-        if now_elapsed >= max_dur && emitted > 0 {
+        if now_elapsed >= max_dur {
             break;
         }
 
@@ -293,11 +308,22 @@ fn run_recording_worker(
                 .clamp(Duration::from_millis(5), frame_period)
         };
 
-        match capture_next_region_frame(&mut stream, region, &stop_flag, grab_budget, &mut rgba_buf)
-        {
+        let mut fresh_frame = false;
+        match capture_next_region_frame_layout(
+            &mut stream,
+            region,
+            &stop_flag,
+            grab_budget,
+            raw_layout,
+            &mut rgba_buf,
+        ) {
             Ok(FrameGrab::Captured) => {
-                if first_frame_rgba.is_none() {
-                    first_frame_rgba = Some(rgba_buf.clone());
+                fresh_frame = true;
+                if poster_png.is_none() {
+                    let (pw, ph, mut small) =
+                        downsample_poster_rgba(&rgba_buf, region.width, region.height, 320, 200);
+                    normalize_poster_to_rgba(&mut small, raw_layout);
+                    poster_png = Some(encode_rgba_to_png_fast(&small, pw, ph).unwrap_or_default());
                 }
             }
             Ok(FrameGrab::Unchanged) => {}
@@ -314,8 +340,13 @@ fn run_recording_worker(
         let after_elapsed = started.elapsed();
         elapsed_ms.store(after_elapsed.as_millis() as u64, Ordering::Relaxed);
         let due = cfr_frames_due(after_elapsed.as_nanos(), emitted, fps);
-        for _ in 0..due {
-            if let Err(err) = push_encoder_rgba_frame(&mut encoder, &rgba_buf) {
+        for slot in 0..due {
+            let push_res = if slot == 0 && fresh_frame {
+                push_encoder_rgba_frame(&mut encoder, &rgba_buf)
+            } else {
+                push_encoder_duplicate_frame(&mut encoder, &rgba_buf)
+            };
+            if let Err(err) = push_res {
                 fatal_err = Some(err);
                 break;
             }
@@ -349,10 +380,7 @@ fn run_recording_worker(
         return;
     }
 
-    let poster_png = first_frame_rgba
-        .as_deref()
-        .and_then(|raw| encode_rgba_to_png_fast(raw, region.width, region.height).ok())
-        .unwrap_or_default();
+    let poster_png = poster_png.unwrap_or_default();
 
     let final_res = finish_video_encoder(encoder).map(|enc| {
         RecordingOutcome::Finished(RecordedVideo {

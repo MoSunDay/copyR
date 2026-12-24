@@ -53,11 +53,36 @@ pub fn render_main_window_with_previews(
     thumbs: &HashMap<String, DecodedThumb>,
     full_images: &HashMap<String, DecodedThumb>,
 ) -> Vec<HitTarget<MainEvent>> {
+    let filtered = visible_items(state, history);
+    render_main_window_with_previews_filtered(
+        pixmap,
+        width,
+        height,
+        scale,
+        state,
+        history,
+        &filtered,
+        thumbs,
+        full_images,
+    )
+}
+
+/// Render the full main history window using a precomputed `filtered` slice (zero redundant scans).
+#[allow(clippy::too_many_arguments)]
+pub fn render_main_window_with_previews_filtered(
+    pixmap: &mut Pixmap,
+    width: f32,
+    height: f32,
+    scale: f32,
+    state: &MainViewState,
+    history: &HistoryState,
+    filtered: &[(usize, &copyr_core::ClipboardItem)],
+    thumbs: &HashMap<String, DecodedThumb>,
+    full_images: &HashMap<String, DecodedThumb>,
+) -> Vec<HitTarget<MainEvent>> {
     let pal = dark_palette();
     pixmap.fill(pal.bg);
     let mut hits = Vec::new();
-
-    draw_top_bar(pixmap, width, scale, state, &pal, &mut hits);
 
     let content_area = UiRect {
         x: PAD,
@@ -66,9 +91,8 @@ pub fn render_main_window_with_previews(
         h: (height - TOP_BAR_H - STATUS_BAR_H - 12.0).max(60.0),
     };
     let (list_area, preview_area) = compute_main_layout(content_area, width, state.show_preview);
-    let filtered = visible_items(state, history);
     draw_history_list(
-        pixmap, list_area, scale, state, &filtered, thumbs, &pal, &mut hits,
+        pixmap, list_area, scale, state, filtered, thumbs, &pal, &mut hits,
     );
 
     if let Some(p_area) = preview_area {
@@ -86,6 +110,9 @@ pub fn render_main_window_with_previews(
         );
     }
 
+    // Draw top & bottom chrome AFTER the scrollable list so partially scrolled rows never paint
+    // over or steal hit-test targets from the search bar or toolbar buttons.
+    draw_top_bar(pixmap, width, scale, state, &pal, &mut hits);
     draw_status_bar(
         pixmap,
         width,

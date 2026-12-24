@@ -1,8 +1,6 @@
-//! Wayland `Dispatch` state for persistent continuous screen capture (`ext` / `wlr`).
+//! Wayland `Dispatch` implementations for persistent continuous screen capture (`ext` / `wlr`).
 
-use std::collections::HashMap;
-
-use copyr_screenshot::{transform_from_wl, OutputInfo, OutputTransform};
+use copyr_screenshot::{transform_from_wl, OutputTransform, WlrBufferCandidate};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
@@ -24,105 +22,9 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
-#[derive(Clone, Debug)]
-pub(crate) struct RawStreamOutput {
-    pub proxy: wl_output::WlOutput,
-    pub name: String,
-    pub description: String,
-    pub logical_x: i32,
-    pub logical_y: i32,
-    pub logical_width: u32,
-    pub logical_height: u32,
-    pub physical_width: u32,
-    pub physical_height: u32,
-    pub integer_scale: i32,
-    pub transform: OutputTransform,
-}
-
-#[derive(Default)]
-pub(crate) struct ExtStreamState {
-    pub width: u32,
-    pub height: u32,
-    pub shm_formats: Vec<wl_shm::Format>,
-    pub constraints_done: bool,
-    pub constraints_revision: u64,
-    pub stopped: bool,
-    pub frame_transform: OutputTransform,
-    pub frame_ready: bool,
-    pub frame_failed: Option<String>,
-}
-
-#[derive(Default)]
-pub(crate) struct WlrStreamState {
-    pub shm_format: Option<wl_shm::Format>,
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-    pub buffer_ready: bool,
-    pub y_invert: bool,
-    pub frame_ready: bool,
-    pub frame_failed: bool,
-}
-
-#[derive(Default)]
-pub(crate) struct StreamState {
-    pub shm: Option<wl_shm::WlShm>,
-    pub xdg_output_mgr: Option<ZxdgOutputManagerV1>,
-    pub ext_capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
-    pub ext_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
-    pub wlr_screencopy_mgr: Option<ZwlrScreencopyManagerV1>,
-    pub outputs: HashMap<ObjectId, RawStreamOutput>,
-    pub output_order: Vec<ObjectId>,
-    pub ext: ExtStreamState,
-    pub wlr: WlrStreamState,
-}
-
-pub(crate) fn finalize_stream_output(raw: &RawStreamOutput) -> OutputInfo {
-    let scale_fallback = raw.integer_scale.max(1) as f64;
-    let logical_w = if raw.logical_width > 0 {
-        raw.logical_width
-    } else {
-        ((raw.physical_width as f64) / scale_fallback).round() as u32
-    };
-    let logical_h = if raw.logical_height > 0 {
-        raw.logical_height
-    } else {
-        ((raw.physical_height as f64) / scale_fallback).round() as u32
-    };
-    let phys_w = if raw.physical_width > 0 {
-        raw.physical_width
-    } else {
-        logical_w
-    };
-    let phys_h = if raw.physical_height > 0 {
-        raw.physical_height
-    } else {
-        logical_h
-    };
-    let scale_x = if logical_w > 0 && phys_w > 0 {
-        f64::from(phys_w) / f64::from(logical_w)
-    } else {
-        scale_fallback
-    };
-    let scale_y = if logical_h > 0 && phys_h > 0 {
-        f64::from(phys_h) / f64::from(logical_h)
-    } else {
-        scale_fallback
-    };
-    OutputInfo {
-        name: raw.name.clone(),
-        description: raw.description.clone(),
-        logical_x: raw.logical_x,
-        logical_y: raw.logical_y,
-        logical_width: logical_w,
-        logical_height: logical_h,
-        physical_width: phys_w,
-        physical_height: phys_h,
-        scale_x,
-        scale_y,
-        transform: raw.transform,
-    }
-}
+pub(crate) use crate::stream_state::{
+    finalize_stream_output, ExtFrameFailure, RawStreamOutput, StreamState,
+};
 
 impl Dispatch<wl_registry::WlRegistry, ()> for StreamState {
     fn event(
@@ -188,13 +90,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for StreamState {
                         ));
                 }
                 "zwlr_screencopy_manager_v1" if state.wlr_screencopy_mgr.is_none() => {
+                    let ver = version.min(3);
+                    state.wlr_version = ver;
                     state.wlr_screencopy_mgr =
-                        Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(
-                            name,
-                            version.min(3),
-                            qh,
-                            (),
-                        ));
+                        Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(name, ver, qh, ()));
                 }
                 _ => {}
             }
@@ -286,13 +185,24 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for StreamState {
     ) {
         match event {
             ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                if !state.ext.shm_formats_collecting {
+                    state.ext.shm_formats.clear();
+                    state.ext.shm_formats_collecting = true;
+                }
                 state.ext.width = width;
                 state.ext.height = height;
             }
             ext_image_copy_capture_session_v1::Event::ShmFormat {
                 format: WEnum::Value(fmt),
-            } => state.ext.shm_formats.push(fmt),
+            } => {
+                if !state.ext.shm_formats_collecting {
+                    state.ext.shm_formats.clear();
+                    state.ext.shm_formats_collecting = true;
+                }
+                state.ext.shm_formats.push(fmt);
+            }
             ext_image_copy_capture_session_v1::Event::Done => {
+                state.ext.shm_formats_collecting = false;
                 state.ext.constraints_done = true;
                 state.ext.constraints_revision = state.ext.constraints_revision.wrapping_add(1);
             }
@@ -305,19 +215,49 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for StreamState {
 impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for StreamState {
     fn event(
         state: &mut Self,
-        _: &ExtImageCopyCaptureFrameV1,
+        proxy: &ExtImageCopyCaptureFrameV1,
         event: ext_image_copy_capture_frame_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // Bug #7: ignore stale events from destroyed/timed-out/renegotiated frames.
+        if state.ext.active_frame_id.as_ref() != Some(&proxy.id()) {
+            return;
+        }
         match event {
             ext_image_copy_capture_frame_v1::Event::Transform {
                 transform: WEnum::Value(t),
             } => state.ext.frame_transform = transform_from_wl(t),
+            ext_image_copy_capture_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if width > 0 && height > 0 {
+                    let x0 = x.max(0) as u32;
+                    let y0 = y.max(0) as u32;
+                    let x1 = x.saturating_add(width).max(0) as u32;
+                    let y1 = y.saturating_add(height).max(0) as u32;
+                    if x1 > x0 && y1 > y0 {
+                        state.ext.damage_rects.push(copyr_screenshot::PixelRect {
+                            x: x0,
+                            y: y0,
+                            width: x1 - x0,
+                            height: y1 - y0,
+                        });
+                    }
+                }
+            }
             ext_image_copy_capture_frame_v1::Event::Ready => state.ext.frame_ready = true,
             ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
-                state.ext.frame_failed = Some(format!("{reason:?}"));
+                state.ext.frame_failed = match reason {
+                    WEnum::Value(
+                        ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints,
+                    ) => Some(ExtFrameFailure::BufferConstraints),
+                    other => Some(ExtFrameFailure::Other(format!("{other:?}"))),
+                };
             }
             _ => {}
         }
@@ -327,12 +267,15 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for StreamState {
 impl Dispatch<ZwlrScreencopyFrameV1, ()> for StreamState {
     fn event(
         state: &mut Self,
-        _: &ZwlrScreencopyFrameV1,
+        proxy: &ZwlrScreencopyFrameV1,
         event: zwlr_screencopy_frame_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.wlr.active_frame_id.as_ref() != Some(&proxy.id()) {
+            return;
+        }
         match event {
             zwlr_screencopy_frame_v1::Event::Buffer {
                 format: WEnum::Value(fmt),
@@ -340,10 +283,17 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for StreamState {
                 height,
                 stride,
             } => {
-                state.wlr.shm_format = Some(fmt);
-                state.wlr.width = width;
-                state.wlr.height = height;
-                state.wlr.stride = stride;
+                state.wlr.buffers.push(WlrBufferCandidate {
+                    format: fmt,
+                    width,
+                    height,
+                    stride,
+                });
+                if state.wlr_version < 3 {
+                    state.wlr.buffer_ready = true;
+                }
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => {
                 state.wlr.buffer_ready = true;
             }
             zwlr_screencopy_frame_v1::Event::Flags {

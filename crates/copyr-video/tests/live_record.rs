@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use copyr_screenshot::encode_rgba_to_png_fast;
 use copyr_video::{
-    cfr_frames_due, hit_test_hud, inspect_mp4_file, recording_status, render_hud_rgba,
-    start_video_recording, stop_video_recording, try_acquire_recording_slot, wait_video_recording,
-    EncoderBackendKind, HudHitAction, RecordingOutcome, VideoCaptureMode, VideoError,
-    VideoRecordOptions, HUD_BUFFER_SCALE, HUD_LOGICAL_HEIGHT, HUD_LOGICAL_WIDTH,
+    cfr_frames_due, finish_video_encoder, hit_test_hud, inspect_mp4_bytes, inspect_mp4_file,
+    open_video_encoder, push_encoder_duplicate_frame, push_encoder_rgba_frame, recording_status,
+    render_hud_rgba, start_video_recording, stop_video_recording, try_acquire_recording_slot,
+    wait_video_recording, EncoderBackendKind, HudHitAction, RecordingOutcome, VideoCaptureMode,
+    VideoError, VideoRecordOptions, HUD_BUFFER_SCALE, HUD_LOGICAL_HEIGHT, HUD_LOGICAL_WIDTH,
 };
 
 #[test]
@@ -43,6 +44,61 @@ fn hud_render_hit_testing_cfr_pacer_and_reentrancy_guard_work() {
     ));
     drop(guard);
     assert!(try_acquire_recording_slot().is_ok());
+}
+
+#[test]
+fn builtin_static_frame_dedup_exact_60fps_and_seek_probe_equivalence() {
+    let tmp = std::env::temp_dir().join(format!("copyr-dedup-60fps-{}.mp4", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+
+    let (w, h, fps) = (160u32, 120u32, 60u32);
+    let mut enc =
+        open_video_encoder(&tmp, w, h, fps, 23, EncoderBackendKind::Builtin).expect("open");
+    let frame = vec![128u8; (w * h * 4) as usize];
+    push_encoder_rgba_frame(&mut enc, &frame).expect("frame 0");
+    for _ in 1..60 {
+        push_encoder_duplicate_frame(&mut enc, &frame).expect("dup frame");
+    }
+    let res = finish_video_encoder(enc).expect("finish");
+    assert_eq!(res.frame_count, 60);
+    assert_eq!(
+        res.duration_ms, 1000,
+        "exact 60fps duration with zero drift"
+    );
+    assert_eq!(res.probe.sample_count, 1, "static frames collapsed in stts");
+
+    let raw = fs::read(&tmp).expect("read mp4");
+    assert_eq!(
+        inspect_mp4_file(&tmp).expect("seek"),
+        inspect_mp4_bytes(&raw).expect("bytes")
+    );
+    assert_eq!(res.content_hash, copyr_core::hash_video_mp4(&raw));
+
+    if Command::new("gst-inspect-1.0")
+        .arg("avdec_h264")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let dec = Command::new("gst-launch-1.0")
+            .args([
+                "-q",
+                "filesrc",
+                &format!("location={}", tmp.display()),
+                "!",
+                "qtdemux",
+                "!",
+                "avdec_h264",
+                "!",
+                "fakesink",
+            ])
+            .output()
+            .expect("decode");
+        assert!(
+            dec.status.success(),
+            "avdec_h264 decode failed on stts-dedup MP4"
+        );
+    }
+    let _ = fs::remove_file(&tmp);
 }
 
 #[test]

@@ -7,8 +7,8 @@ use copyr_hotkeys::{
 };
 
 use crate::prefs_model::{
-    build_saved_config, BoolOption, CaptureModal, NumericStep, PrefsCommand, PrefsEvent,
-    PrefsState, ShortcutTarget,
+    build_saved_config, filtered_app_rows, filtered_global_rows, BoolOption, CaptureModal,
+    NumericStep, PrefsCommand, PrefsEvent, PrefsState, PrefsTab, ShortcutTarget,
 };
 
 /// Pure reducer processing any [`PrefsEvent`] into `(next_state, optional_command)`.
@@ -45,6 +45,13 @@ pub fn reduce_prefs_event(
             }
             (next, None)
         }
+        PrefsEvent::FilterPushStr(text) => {
+            if !text.is_empty() {
+                next.shortcut_filter.push_str(&text);
+                next.scroll_y = 0.0;
+            }
+            (next, None)
+        }
         PrefsEvent::FilterBackspace => {
             next.shortcut_filter.pop();
             next.scroll_y = 0.0;
@@ -55,8 +62,14 @@ pub fn reduce_prefs_event(
             next.scroll_y = 0.0;
             (next, None)
         }
+        PrefsEvent::WindowResized { height } => {
+            next.window_height = height.max(240.0);
+            next.scroll_y = next.scroll_y.clamp(0.0, max_prefs_scroll(&next));
+            (next, None)
+        }
         PrefsEvent::ScrollBy(delta) => {
-            next.scroll_y = (next.scroll_y + delta).max(0.0);
+            let max_s = max_prefs_scroll(&next);
+            next.scroll_y = (next.scroll_y + delta).clamp(0.0, max_s);
             (next, None)
         }
         PrefsEvent::OpenCapture { target, slot_index } => {
@@ -93,6 +106,12 @@ pub fn reduce_prefs_event(
                         true,
                         format!("已录制快捷键：{}（点击保存生效）", format_shortcut(&sc)),
                     ));
+                } else if let Some(idx) = modal.slot_index {
+                    // Bug #8: confirming after Backspace-clear removes the existing binding.
+                    remove_binding_slot(&mut next, modal.target, idx);
+                    next.dirty = true;
+                    next.status_banner =
+                        Some((true, String::from("已移除该快捷键绑定（点击保存生效）")));
                 }
             }
             (next, None)
@@ -279,4 +298,18 @@ fn apply_numeric_step(cfg: &mut CopyrConfig, step: NumericStep) {
                 (cfg.video.max_duration_secs as isize + delta).clamp(5, 3600) as u64;
         }
     }
+}
+
+fn max_prefs_scroll(state: &PrefsState) -> f32 {
+    // Bug #28: compute scroll limit against actual window height so short windows never clip bottom controls.
+    let viewport_h = (state.window_height - 150.0).max(120.0);
+    let content_h = match state.tab {
+        PrefsTab::General => 540.0,
+        PrefsTab::HistoryAndScreenshot => 740.0,
+        PrefsTab::Shortcuts => {
+            let rows = filtered_global_rows(state).len() + filtered_app_rows(state).len();
+            (rows as f32) * 48.0 + 120.0
+        }
+    };
+    (content_h - viewport_h).max(0.0)
 }

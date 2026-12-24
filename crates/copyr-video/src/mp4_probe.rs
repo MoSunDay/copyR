@@ -1,9 +1,12 @@
 //! Pure-Rust ISO BMFF (`.mp4`) structural parser and metadata inspector (zero external tools).
 
-use std::fs;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::model::VideoError;
+
+const MAX_MOOV_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Structural metadata extracted by [`inspect_mp4_bytes`] or [`inspect_mp4_file`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,10 +23,75 @@ pub struct Mp4Probe {
     pub byte_len: u64,
 }
 
-/// Inspect an `.mp4` file on disk and return its verified structural [`Mp4Probe`].
+/// Inspect an `.mp4` file on disk via `Seek` (skipping `mdat` payload) without loading the video.
 pub fn inspect_mp4_file(path: &Path) -> Result<Mp4Probe, VideoError> {
-    let bytes = fs::read(path)?;
-    inspect_mp4_bytes(&bytes)
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 16 {
+        return Err(VideoError::Mp4(String::from("MP4 file too short")));
+    }
+
+    let mut major_brand = String::new();
+    let mut moov_pos: Option<u64> = None;
+    let mut mdat_pos: Option<u64> = None;
+    let mut moov_bytes: Option<Vec<u8>> = None;
+
+    let mut offset = 0u64;
+    while offset + 8 <= file_len {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr)?;
+        let size32 = u64::from(u32::from_be_bytes(hdr[0..4].try_into().unwrap()));
+        let fourcc: [u8; 4] = hdr[4..8].try_into().unwrap();
+        let (hdr_len, total_len) = if size32 == 0 {
+            (8u64, file_len - offset)
+        } else if size32 == 1 {
+            if offset + 16 > file_len {
+                return Err(VideoError::Mp4(String::from("truncated MP4 64-bit box")));
+            }
+            let mut ext = [0u8; 8];
+            file.read_exact(&mut ext)?;
+            (16u64, u64::from_be_bytes(ext))
+        } else {
+            (8u64, size32)
+        };
+        if total_len < hdr_len || offset.saturating_add(total_len) > file_len {
+            return Err(VideoError::Mp4(format!(
+                "invalid box {:?} size {total_len} at {offset}",
+                String::from_utf8_lossy(&fourcc)
+            )));
+        }
+        let payload_len = total_len - hdr_len;
+        match &fourcc {
+            b"ftyp" if payload_len >= 4 => {
+                let mut brand = [0u8; 4];
+                file.read_exact(&mut brand)?;
+                major_brand = String::from_utf8_lossy(&brand).into_owned();
+            }
+            b"moov" => {
+                if payload_len > MAX_MOOV_BYTES {
+                    return Err(VideoError::Mp4(String::from("moov box exceeds safety cap")));
+                }
+                let mut buf = vec![0u8; payload_len as usize];
+                file.read_exact(&mut buf)?;
+                moov_pos = Some(offset);
+                moov_bytes = Some(buf);
+            }
+            b"mdat" if mdat_pos.is_none() => {
+                mdat_pos = Some(offset);
+            }
+            _ => {}
+        }
+        offset += total_len;
+    }
+
+    finalize_mp4_probe(
+        major_brand,
+        moov_pos,
+        mdat_pos,
+        moov_bytes.as_deref(),
+        file_len,
+    )
 }
 
 /// Parse an ISO BMFF `.mp4` buffer, verifying `ftyp`, `moov`, `mvhd`, `avc1`/`avcC`, `stsz`, `mdat`.
@@ -32,8 +100,8 @@ pub fn inspect_mp4_bytes(bytes: &[u8]) -> Result<Mp4Probe, VideoError> {
         return Err(VideoError::Mp4(String::from("MP4 buffer too short")));
     }
     let mut major_brand = String::new();
-    let mut moov_pos: Option<usize> = None;
-    let mut mdat_pos: Option<usize> = None;
+    let mut moov_pos: Option<u64> = None;
+    let mut mdat_pos: Option<u64> = None;
     let mut moov_slice: Option<&[u8]> = None;
 
     let mut offset = 0usize;
@@ -44,17 +112,33 @@ pub fn inspect_mp4_bytes(bytes: &[u8]) -> Result<Mp4Probe, VideoError> {
                 major_brand = String::from_utf8_lossy(&payload[..4]).into_owned();
             }
             b"moov" => {
-                moov_pos = Some(offset);
+                moov_pos = Some(offset as u64);
                 moov_slice = Some(payload);
             }
             b"mdat" if mdat_pos.is_none() => {
-                mdat_pos = Some(offset);
+                mdat_pos = Some(offset as u64);
             }
             _ => {}
         }
         offset = next_off;
     }
 
+    finalize_mp4_probe(
+        major_brand,
+        moov_pos,
+        mdat_pos,
+        moov_slice,
+        bytes.len() as u64,
+    )
+}
+
+fn finalize_mp4_probe(
+    major_brand: String,
+    moov_pos: Option<u64>,
+    mdat_pos: Option<u64>,
+    moov_slice: Option<&[u8]>,
+    byte_len: u64,
+) -> Result<Mp4Probe, VideoError> {
     if major_brand.is_empty() {
         return Err(VideoError::Mp4(String::from("missing ftyp box")));
     }
@@ -85,7 +169,7 @@ pub fn inspect_mp4_bytes(bytes: &[u8]) -> Result<Mp4Probe, VideoError> {
         codec: parsed.codec,
         has_avcc: parsed.has_avcc,
         faststart: moov_pos.is_some_and(|m| m < mdat_off),
-        byte_len: bytes.len() as u64,
+        byte_len,
     })
 }
 

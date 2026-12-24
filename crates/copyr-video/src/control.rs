@@ -79,3 +79,75 @@ pub fn cancel_controller(ctrl: &RecordingController) {
     ctrl.cancel_flag.store(true, Ordering::Release);
     ctrl.stop_flag.store(true, Ordering::Release);
 }
+
+/// Compute effective physical-to-logical scale factors for HUD corner avoidance.
+pub(crate) fn effective_output_scale(
+    output_w: u32,
+    output_h: u32,
+    info: &copyr_screenshot::OutputInfo,
+) -> (f64, f64) {
+    let sx = if info.logical_width > 0 && output_w > 0 {
+        f64::from(output_w) / f64::from(info.logical_width)
+    } else {
+        info.scale_x
+    };
+    let sy = if info.logical_height > 0 && output_h > 0 {
+        f64::from(output_h) / f64::from(info.logical_height)
+    } else {
+        info.scale_y
+    };
+    let fx = if sx.is_finite() && sx > 0.0 { sx } else { 1.0 };
+    let fy = if sy.is_finite() && sy > 0.0 { sy } else { 1.0 };
+    (fx, fy)
+}
+
+/// Box-filter downsample a video frame to `<= max_w x max_h` RGBA8/BGRx for compact poster encoding.
+pub fn downsample_poster_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    if width == 0 || height == 0 {
+        return (0, 0, Vec::new());
+    }
+    let mw = max_w.max(1);
+    let mh = max_h.max(1);
+    if width <= mw && height <= mh {
+        return (width, height, rgba.to_vec());
+    }
+    let scale = (f64::from(mw) / f64::from(width)).min(f64::from(mh) / f64::from(height));
+    let dw = ((f64::from(width) * scale).round() as usize).clamp(1, mw as usize);
+    let dh = ((f64::from(height) * scale).round() as usize).clamp(1, mh as usize);
+    let (sw, sh) = (width as usize, height as usize);
+    let mut out = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let y0 = (dy * sh) / dh;
+        let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let (mut sr, mut sg, mut sb, mut sa, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let off = (sy * sw + sx) * 4;
+                    if off + 4 <= rgba.len() {
+                        sr += u64::from(rgba[off]);
+                        sg += u64::from(rgba[off + 1]);
+                        sb += u64::from(rgba[off + 2]);
+                        sa += u64::from(rgba[off + 3]);
+                        n += 1;
+                    }
+                }
+            }
+            let c = n.max(1);
+            let d = (dy * dw + dx) * 4;
+            out[d] = (sr / c) as u8;
+            out[d + 1] = (sg / c) as u8;
+            out[d + 2] = (sb / c) as u8;
+            out[d + 3] = (sa / c) as u8;
+        }
+    }
+    (dw as u32, dh as u32, out)
+}

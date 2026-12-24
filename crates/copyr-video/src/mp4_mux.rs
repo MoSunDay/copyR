@@ -1,4 +1,8 @@
-//! Pure-Rust ISO BMFF (`.mp4`) faststart muxer (`ftyp` + `moov` + `mdat`).
+//! Pure-Rust ISO BMFF (`.mp4`) faststart muxer (`ftyp` + `moov` + `mdat`) with streaming hash.
+
+use std::io::Write;
+
+use copyr_core::{finish_video_mp4_hasher, new_video_mp4_hasher, update_video_mp4_hasher};
 
 use crate::model::VideoError;
 
@@ -19,6 +23,50 @@ pub fn mux_h264_to_mp4(
     pps: &[u8],
     samples: &[H264Sample],
 ) -> Result<Vec<u8>, VideoError> {
+    let mut out = Vec::new();
+    mux_h264_to_mp4_writer(&mut out, width, height, timescale, sps, pps, samples)?;
+    Ok(out)
+}
+
+/// Stream a faststart ISO BMFF `.mp4` directly into `writer` with zero intermediate `avcc` copies.
+pub fn mux_h264_to_mp4_writer<W: Write>(
+    writer: &mut W,
+    width: u32,
+    height: u32,
+    timescale: u32,
+    sps: &[u8],
+    pps: &[u8],
+    samples: &[H264Sample],
+) -> Result<u64, VideoError> {
+    let (bytes, _) =
+        mux_h264_to_mp4_writer_inner(writer, false, width, height, timescale, sps, pps, samples)?;
+    Ok(bytes)
+}
+
+/// Stream a faststart ISO BMFF `.mp4` directly into `writer` while computing its SHA-256 hash inline.
+pub fn mux_h264_to_mp4_writer_hashed<W: Write>(
+    writer: &mut W,
+    width: u32,
+    height: u32,
+    timescale: u32,
+    sps: &[u8],
+    pps: &[u8],
+    samples: &[H264Sample],
+) -> Result<(u64, String), VideoError> {
+    mux_h264_to_mp4_writer_inner(writer, true, width, height, timescale, sps, pps, samples)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mux_h264_to_mp4_writer_inner<W: Write>(
+    writer: &mut W,
+    compute_hash: bool,
+    width: u32,
+    height: u32,
+    timescale: u32,
+    sps: &[u8],
+    pps: &[u8],
+    samples: &[H264Sample],
+) -> Result<(u64, String), VideoError> {
     if width == 0 || height == 0 || timescale == 0 || sps.len() < 4 || pps.is_empty() {
         return Err(VideoError::Mp4(String::from(
             "invalid MP4 mux parameters (dims, timescale, SPS, or PPS)",
@@ -28,18 +76,15 @@ pub fn mux_h264_to_mp4(
         return Err(VideoError::NoFramesCaptured);
     }
 
-    let mut avcc_samples: Vec<Vec<u8>> = Vec::with_capacity(samples.len());
     let mut sample_sizes: Vec<u32> = Vec::with_capacity(samples.len());
     let mut total_mdat_payload = 0usize;
     for sample in samples {
-        let mut encoded = Vec::new();
+        let mut sz = 0usize;
         for nal in &sample.nal_units {
-            encoded.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            encoded.extend_from_slice(nal);
+            sz = sz.saturating_add(4 + nal.len());
         }
-        sample_sizes.push(encoded.len() as u32);
-        total_mdat_payload = total_mdat_payload.saturating_add(encoded.len());
-        avcc_samples.push(encoded);
+        sample_sizes.push(sz as u32);
+        total_mdat_payload = total_mdat_payload.saturating_add(sz);
     }
 
     let total_ticks: u64 = samples
@@ -77,15 +122,28 @@ pub fn mux_h264_to_mp4(
         return Err(VideoError::Mp4(String::from("mdat exceeded 4 GiB limit")));
     }
 
-    let mut out = Vec::with_capacity(ftyp.len() + moov.len() + mdat_size);
-    out.extend_from_slice(&ftyp);
-    out.extend_from_slice(&moov);
-    out.extend_from_slice(&(mdat_size as u32).to_be_bytes());
-    out.extend_from_slice(b"mdat");
-    for s in avcc_samples {
-        out.extend_from_slice(&s);
+    let mut hasher = compute_hash.then(new_video_mp4_hasher);
+    let mut write_chunk = |bytes: &[u8]| -> Result<(), VideoError> {
+        writer.write_all(bytes)?;
+        if let Some(h) = hasher.as_mut() {
+            update_video_mp4_hasher(h, bytes);
+        }
+        Ok(())
+    };
+
+    write_chunk(&ftyp)?;
+    write_chunk(&moov)?;
+    write_chunk(&(mdat_size as u32).to_be_bytes())?;
+    write_chunk(b"mdat")?;
+    for sample in samples {
+        for nal in &sample.nal_units {
+            write_chunk(&(nal.len() as u32).to_be_bytes())?;
+            write_chunk(nal)?;
+        }
     }
-    Ok(out)
+    let total_bytes = (ftyp.len() + moov.len() + mdat_size) as u64;
+    let hash = hasher.map(finish_video_mp4_hasher).unwrap_or_default();
+    Ok((total_bytes, hash))
 }
 
 fn build_ftyp_box() -> Vec<u8> {

@@ -6,7 +6,8 @@ use copyr_core::{HistoryState, ItemContent, ItemSource};
 use tiny_skia::Pixmap;
 
 use crate::canvas::{
-    blit_rgba_scaled, dark_palette, fill_rounded_rect, stroke_rounded_rect, HitTarget, UiRect,
+    blit_rgba_scaled_cached, dark_palette, fill_rounded_rect, stroke_rounded_rect, HitTarget,
+    UiRect,
 };
 use crate::main_model::{format_byte_size, DecodedThumb};
 use crate::main_rows::fit_rect;
@@ -61,7 +62,22 @@ pub fn render_tray_menu(
     let visible = tray_visible_items(state, history);
     let list_top = PAD + FILTER_H + 8.0;
     let list_bottom = height - FOOTER_H - 8.0;
+    let avail_h = (list_bottom - list_top).max(40.0);
     let mut y = list_top;
+
+    // Scroll viewport window so `state.selected_pos` stays visible when tray_items overflows 620px.
+    let mut start_idx = 0usize;
+    let sel = state.selected_pos.min(visible.len().saturating_sub(1));
+    if !visible.is_empty() {
+        let mut h_sum = 0.0f32;
+        for (i, &(_, item)) in visible.iter().enumerate().take(sel + 1) {
+            h_sum += tray_row_height(item, state.show_images) + if i > 0 { 4.0 } else { 0.0 };
+        }
+        while h_sum > avail_h && start_idx < sel {
+            h_sum -= tray_row_height(visible[start_idx].1, state.show_images) + 4.0;
+            start_idx += 1;
+        }
+    }
 
     if visible.is_empty() {
         draw_text_line(
@@ -75,7 +91,7 @@ pub fn render_tray_menu(
             scale,
         );
     } else {
-        for (idx, &(_, item)) in visible.iter().enumerate() {
+        for (idx, &(_, item)) in visible.iter().enumerate().skip(start_idx) {
             let row_h = tray_row_height(item, state.show_images);
             if y + row_h > list_bottom {
                 break;
@@ -161,10 +177,11 @@ pub fn render_tray_menu(
                             h: row.h - 10.0,
                         };
                         fill_rounded_rect(pixmap, tbox, 4.0, pal.surface, scale);
-                        if let Some(decoded) = thumbs.get(&item.content_hash) {
+                        if let Some(decoded) = thumbs.get(item.content_hash.as_str()) {
                             let fitted = fit_rect(decoded.width, decoded.height, tbox);
-                            blit_rgba_scaled(
+                            blit_rgba_scaled_cached(
                                 pixmap,
+                                item.content_hash.as_str(),
                                 &decoded.rgba,
                                 decoded.width,
                                 decoded.height,

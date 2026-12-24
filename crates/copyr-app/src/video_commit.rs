@@ -13,7 +13,7 @@ use copyr_config::{default_config_path, load_config_or_default, VideoConfig};
 use copyr_core::{HistoryPolicy, HistoryState, ItemContent, VideoMeta};
 use copyr_store::{
     default_data_dir, load_history, save_history_and_gc, store_paths, store_video_poster_thumb,
-    StorePaths,
+    sync_history_incremental, HistoryDb, StorePaths,
 };
 use copyr_video::{
     default_video_output_path, parse_encoder_backend, resolve_video_output_dir,
@@ -21,7 +21,7 @@ use copyr_video::{
     VideoRecordOptions,
 };
 
-use crate::daemon_state::DaemonState;
+use crate::daemon_state::{arm_video_self_suppression, DaemonState};
 use crate::screenshot_flow::now_epoch_ms;
 use crate::video_flow::{resolve_capture_mode, RecordRequestParams};
 
@@ -64,12 +64,13 @@ pub fn build_record_options(
     }
 }
 
-/// Atomically persist a recorded MP4 into copyR history (`thumbs/` + SQLite) and publish
-/// `text/uri-list` + `x-special/gnome-copied-files` + path to Wayland clipboard (zero echo).
+/// Atomically persist a recorded MP4 into copyR history (`thumbs/` + SQLite) using incremental
+/// WAL sync when `db` is provided and 4-hash self-suppression for URI clipboard echoes.
 #[allow(clippy::too_many_arguments)]
-pub fn commit_recorded_video(
+pub fn commit_recorded_video_with_db(
     recorded: RecordedVideo,
     store_paths: &StorePaths,
+    db: Option<&mut HistoryDb>,
     history: &HistoryState,
     pipeline: &PipelineState,
     history_policy: &HistoryPolicy,
@@ -86,8 +87,8 @@ pub fn commit_recorded_video(
         frame_count: recorded.frame_count,
         fps: recorded.fps,
         byte_len: recorded.byte_len,
-        mime: String::from("video/mp4"),
-        file_path: file_path_str.clone(),
+        mime: copyr_core::SharedStr::from("video/mp4"),
+        file_path: copyr_core::SharedStr::from(file_path_str.as_str()),
     };
 
     let (next_history, next_pipeline, item_id) = if video_cfg.record_to_history {
@@ -111,18 +112,29 @@ pub fn commit_recorded_video(
                 if !poster_png.is_empty() {
                     let _ = store_video_poster_thumb(store_paths, content_hash, poster_png);
                 }
-                save_history_and_gc(store_paths, &outcome.history)?;
+                persist_video_history(store_paths, db, history, &outcome.history)?;
                 Some(*id)
             }
             IngestAction::Promoted { id } => {
-                save_history_and_gc(store_paths, &outcome.history)?;
+                persist_video_history(store_paths, db, history, &outcome.history)?;
                 Some(*id)
             }
             _ => None,
         };
         (outcome.history, outcome.pipeline, id)
     } else {
-        (history.clone(), pipeline.clone(), None)
+        let next_pipe = if video_cfg.copy_to_clipboard {
+            arm_video_self_suppression(
+                pipeline,
+                &recorded.content_hash,
+                &file_path_str,
+                now_ms,
+                pipeline_cfg.self_suppress_ms,
+            )
+        } else {
+            pipeline.clone()
+        };
+        (history.clone(), next_pipe, None)
     };
 
     if video_cfg.copy_to_clipboard {
@@ -150,13 +162,54 @@ pub fn commit_recorded_video(
     })
 }
 
+/// Convenience wrapper persisting a recorded MP4 via a fresh SQLite connection.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_recorded_video(
+    recorded: RecordedVideo,
+    store_paths: &StorePaths,
+    history: &HistoryState,
+    pipeline: &PipelineState,
+    history_policy: &HistoryPolicy,
+    pipeline_cfg: &PipelineConfig,
+    clip_handle: Option<&ClipboardHandle>,
+    video_cfg: &VideoConfig,
+    now_ms: u64,
+) -> Result<VideoCommitResult> {
+    commit_recorded_video_with_db(
+        recorded,
+        store_paths,
+        None,
+        history,
+        pipeline,
+        history_policy,
+        pipeline_cfg,
+        clip_handle,
+        video_cfg,
+        now_ms,
+    )
+}
+
+fn persist_video_history(
+    store_paths: &StorePaths,
+    db: Option<&mut HistoryDb>,
+    prev: &HistoryState,
+    next: &HistoryState,
+) -> Result<()> {
+    if let Some(conn) = db {
+        sync_history_incremental(conn, store_paths, prev, next)?;
+    } else {
+        save_history_and_gc(store_paths, next)?;
+    }
+    Ok(())
+}
+
 /// Launch the desktop default media player (`xdg-open`) for a recorded video history item.
 pub fn open_video_item_xdg(shared: &Arc<Mutex<DaemonState>>, item_id: u64) -> Option<String> {
     let path = shared.lock().ok().and_then(|st| {
         st.history.items.iter().find_map(|it| {
             if it.id == item_id {
                 match &it.content {
-                    ItemContent::Video { meta } => Some(meta.file_path.clone()),
+                    ItemContent::Video { meta } => Some(meta.file_path.to_string()),
                     _ => None,
                 }
             } else {

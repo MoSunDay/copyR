@@ -1,49 +1,39 @@
 //! Pure Wayland main history window host wired to copyR daemon state.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use copyr_config::save_config_atomic;
-use copyr_core::{
-    edit_text_item, empty_history, move_down, move_to_bottom, move_to_top, move_up, push_item,
-    remove_items, text_draft, toggle_pin, ItemContent, ItemSource,
-};
-use copyr_hotkeys::{app_table_from_config, default_app_shortcut_table};
-use copyr_store::{load_image_bytes, save_history_and_gc};
+use copyr_core::{filter_items_cached, materialize_filtered_items, new_filter_cache, ItemContent};
+use copyr_hotkeys::app_table_from_config;
 use copyr_ui::{
-    decode_png_thumb, hit_test, init_main_view_state, reduce_main_event,
-    render_main_window_with_previews, run_wayland_window, visible_items, DecodedThumb, HitTarget,
-    MainCommand, MainEvent, MainViewState, WindowControl, WindowInputEvent,
+    compute_main_layout, create_window_close_pair, hit_test, init_main_view_state, rect_contains,
+    reduce_main_event, render_main_window_delta, run_wayland_window_dirty, MainEvent,
+    MainRenderCache, UiRect, WindowControl, WindowInputEvent,
 };
 
-use crate::daemon_state::{
-    activate_item_by_id, build_live_clipboard_snapshot, copy_items_by_ids,
-    export_item_png_to_pictures, policy_from_config, run_daemon_screenshot, set_daemon_storing,
-    sync_thumb_map, DaemonState,
-};
+use crate::daemon_state::{activate_item_by_id, run_daemon_screenshot, DaemonState};
 use crate::popup_host::spawn_prefs_window;
-use crate::screenshot_flow::now_epoch_ms;
-use crate::video_flow::{
-    open_video_item_xdg, start_or_toggle_daemon_recording, RecordRequestParams,
-};
+use crate::thumb_lru::{ensure_full_image_lru, sync_visible_thumbs_via_lru, visible_media_hashes};
+use crate::ui_commands::{handle_main_command, MainWindowCtx};
+use crate::video_flow::{start_or_toggle_daemon_recording, RecordRequestParams};
 
-struct MainWindowCtx {
-    ui_state: MainViewState,
-    hits: Vec<HitTarget<MainEvent>>,
-    thumbs: HashMap<String, DecodedThumb>,
-    full_images: HashMap<String, DecodedThumb>,
-    deferred_activate: Option<(u64, bool)>,
-    deferred_screenshot: bool,
-    deferred_record: bool,
-    deferred_prefs: bool,
+struct MainOpenGuard(Arc<Mutex<DaemonState>>);
+
+impl Drop for MainOpenGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.0.lock() {
+            st.main_open = false;
+            st.main_close = None;
+        }
+    }
 }
 
 /// Open the CopyQ-style pure Wayland main history window on a dedicated UI thread.
 pub fn spawn_main_window(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc::Sender<()>) {
-    {
+    let close_rx = {
         let Ok(mut st) = shared.lock() else {
             return;
         };
@@ -51,87 +41,162 @@ pub fn spawn_main_window(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc::Sen
             return;
         }
         st.main_open = true;
-    }
+        match create_window_close_pair() {
+            Ok((handle, rx)) => {
+                st.main_close = Some(handle);
+                Some(rx)
+            }
+            Err(_) => None,
+        }
+    };
 
-    let _ = thread::Builder::new()
+    let shared_spawn = Arc::clone(&shared);
+    if thread::Builder::new()
         .name(String::from("copyr-main-ui"))
         .spawn(move || {
-            let (cfg, init_w, init_h) = {
-                let Ok(st) = shared.lock() else {
+            let _guard = MainOpenGuard(Arc::clone(&shared_spawn));
+            let (cfg, init_w, init_h, init_cfg_rev) = {
+                let Ok(st) = shared_spawn.lock() else {
                     return;
                 };
                 (
                     st.config.clone(),
                     st.config.behavior.window_width,
                     st.config.behavior.window_height,
+                    st.config_rev,
                 )
             };
             let ctx = RefCell::new(MainWindowCtx {
                 ui_state: init_main_view_state(&cfg),
+                app_table: app_table_from_config(&cfg.shortcuts.app).0,
                 hits: Vec::new(),
                 thumbs: HashMap::new(),
+                last_config_rev: init_cfg_rev,
+                filter_cache: new_filter_cache(),
+                render_cache: MainRenderCache::default(),
                 full_images: HashMap::new(),
+                full_image_order: VecDeque::new(),
                 deferred_activate: None,
                 deferred_screenshot: false,
                 deferred_record: false,
                 deferred_prefs: false,
             });
 
-            let shared_render = Arc::clone(&shared);
-            let shared_ev = Arc::clone(&shared);
+            let shared_render = Arc::clone(&shared_spawn);
+            let shared_ev = Arc::clone(&shared_spawn);
             let shutdown_ev = shutdown_tx.clone();
+            let unfocus_delay = cfg.behavior.close_on_unfocus_delay_ms;
 
-            let _ = run_wayland_window(
+            let _ = run_wayland_window_dirty(
                 "copyR",
                 "copyR",
                 init_w,
                 init_h,
+                close_rx,
+                unfocus_delay,
                 |pixmap, w, h, scale| {
-                    let Ok(st) = shared_render.lock() else {
-                        return;
+                    let mut c_guard = ctx.borrow_mut();
+                    let c = &mut *c_guard;
+                    // Bug #9/#14: zero disk I/O under DaemonState lock; grab Arc<HistoryState> in ~5ns
+                    // and sync hot-reloaded config fields when `config_rev` advances.
+                    let (
+                        history,
+                        store_paths,
+                        history_rev,
+                        config_rev,
+                        storing_enabled,
+                        rec_active,
+                        reloaded_cfg,
+                    ) = {
+                        let Ok(st) = shared_render.lock() else {
+                            return Vec::new();
+                        };
+                        let cfg_opt =
+                            (st.config_rev != c.last_config_rev).then(|| st.config.clone());
+                        (
+                            Arc::clone(&st.history),
+                            st.store_paths.clone(),
+                            st.history_rev,
+                            st.config_rev,
+                            st.pipeline.storing_enabled,
+                            st.active_recording.is_some(),
+                            cfg_opt,
+                        )
                     };
-                    let mut c = ctx.borrow_mut();
-                    c.ui_state.storing_enabled = st.pipeline.storing_enabled;
-                    c.ui_state.recording_active = st.active_recording.is_some();
-                    sync_thumb_map(&st.store_paths, &st.history, &mut c.thumbs, None);
+                    if let Some(new_cfg) = reloaded_cfg {
+                        c.last_config_rev = config_rev;
+                        c.ui_state.max_items = new_cfg.history.max_items;
+                        c.ui_state.row_index_from_one = new_cfg.behavior.row_index_from_one;
+                        c.ui_state.filter_case_insensitive =
+                            new_cfg.behavior.filter_case_insensitive;
+                        c.ui_state.activate_single_click = new_cfg.behavior.activate_single_click;
+                        c.ui_state.close_on_unfocus = new_cfg.behavior.close_on_unfocus;
+                        c.app_table = app_table_from_config(&new_cfg.shortcuts.app).0;
+                    }
+                    c.ui_state.storing_enabled = storing_enabled;
+                    c.ui_state.recording_active = rec_active;
+
+                    let filtered_indices = filter_items_cached(
+                        &mut c.filter_cache,
+                        history_rev,
+                        &history,
+                        &c.ui_state.filter_query,
+                        c.ui_state.filter_case_insensitive,
+                    );
+                    let filtered = materialize_filtered_items(&history, &filtered_indices);
+                    if filtered.is_empty() {
+                        c.ui_state.selected_pos = 0;
+                    } else if c.ui_state.selected_pos >= filtered.len() {
+                        c.ui_state.selected_pos = filtered.len() - 1;
+                    }
+
+                    // R3-2: viewport-lazy thumbnail sync via shared 64-slot DaemonState.thumb_cache.
+                    let needed = visible_media_hashes(&filtered, c.ui_state.scroll_y, h, 2);
+                    sync_visible_thumbs_via_lru(
+                        &shared_render,
+                        &store_paths,
+                        &needed,
+                        &mut c.thumbs,
+                    );
+
                     if c.ui_state.show_preview {
-                        let vis = visible_items(&c.ui_state, &st.history);
-                        if let Some((_, item)) = vis.get(c.ui_state.selected_pos) {
+                        if let Some((_, item)) = filtered.get(c.ui_state.selected_pos) {
                             if matches!(item.content, ItemContent::Image { .. }) {
-                                if !c.full_images.contains_key(&item.content_hash) {
-                                    c.full_images.clear();
-                                    if let Ok(png) =
-                                        load_image_bytes(&st.store_paths, &item.content_hash)
-                                    {
-                                        if let Some(dec) = decode_png_thumb(&png) {
-                                            c.full_images.insert(item.content_hash.clone(), dec);
-                                        }
-                                    }
-                                }
-                            } else {
-                                c.full_images.clear();
+                                ensure_full_image_lru(
+                                    &mut c.full_images,
+                                    &mut c.full_image_order,
+                                    &store_paths,
+                                    &item.content_hash,
+                                );
                             }
-                        } else {
-                            c.full_images.clear();
                         }
                     } else if !c.full_images.is_empty() {
                         c.full_images.clear();
+                        c.full_image_order.clear();
                     }
-                    c.hits = render_main_window_with_previews(
+
+                    let (hits, dirty) = render_main_window_delta(
+                        &mut c.render_cache,
                         pixmap,
                         w,
                         h,
                         scale,
+                        history_rev,
                         &c.ui_state,
-                        &st.history,
+                        &history,
+                        &filtered,
                         &c.thumbs,
                         &c.full_images,
                     );
+                    c.hits = hits;
+                    dirty
                 },
                 |win_ev| {
-                    let mut c = ctx.borrow_mut();
+                    let mut c_guard = ctx.borrow_mut();
+                    let c = &mut *c_guard;
                     let ev = match win_ev {
                         WindowInputEvent::CloseRequested => return WindowControl::Close,
+                        WindowInputEvent::Focused => return WindowControl::Continue,
                         WindowInputEvent::KeyPress {
                             shortcut,
                             typed_char,
@@ -140,7 +205,24 @@ pub fn spawn_main_window(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc::Sen
                             typed_char,
                         },
                         WindowInputEvent::TextInputCommit(text) => MainEvent::ImeCommit(text),
-                        WindowInputEvent::ScrollVertical(delta) => MainEvent::ScrollBy(delta),
+                        WindowInputEvent::ScrollVertical { delta, x, y } => {
+                            let content = UiRect {
+                                x: 12.0,
+                                y: 56.0,
+                                w: (c.ui_state.window_width as f32 - 24.0).max(200.0),
+                                h: (c.ui_state.window_height as f32 - 90.0).max(60.0),
+                            };
+                            let (_, preview_area) = compute_main_layout(
+                                content,
+                                c.ui_state.window_width as f32,
+                                c.ui_state.show_preview,
+                            );
+                            if preview_area.is_some_and(|r| rect_contains(r, x, y)) {
+                                MainEvent::ScrollPreview(delta)
+                            } else {
+                                MainEvent::ScrollBy(delta)
+                            }
+                        }
                         WindowInputEvent::Resized { width, height } => {
                             MainEvent::WindowResized { width, height }
                         }
@@ -171,165 +253,42 @@ pub fn spawn_main_window(shared: Arc<Mutex<DaemonState>>, shutdown_tx: mpsc::Sen
                         }
                     };
 
-                    let (history, table) = {
+                    let (next_ui, cmd) = {
                         let Ok(st) = shared_ev.lock() else {
                             return WindowControl::Close;
                         };
-                        (
-                            st.history.clone(),
-                            app_table_from_config(&st.config.shortcuts.app).0,
-                        )
+                        reduce_main_event(&c.ui_state, &st.history, ev, &c.app_table)
                     };
-                    let (next_ui, cmd) = reduce_main_event(&c.ui_state, &history, ev, &table);
+                    let state_changed = next_ui != c.ui_state;
                     c.ui_state = next_ui;
-                    handle_main_command(&shared_ev, &mut c, cmd, &shutdown_ev)
+                    handle_main_command(&shared_ev, c, cmd, state_changed, &shutdown_ev)
                 },
             );
 
-            if let Ok(mut st) = shared.lock() {
-                st.main_open = false;
-            }
+            drop(_guard);
             let c = ctx.into_inner();
             if let Some((item_id, paste)) = c.deferred_activate {
                 thread::sleep(Duration::from_millis(35));
-                let _ = activate_item_by_id(&shared, item_id, paste);
+                let _ = activate_item_by_id(&shared_spawn, item_id, paste);
             }
             if c.deferred_screenshot {
                 thread::sleep(Duration::from_millis(50));
-                let _ = run_daemon_screenshot(&shared, false);
+                let _ = run_daemon_screenshot(&shared_spawn, false);
             }
             if c.deferred_record {
                 thread::sleep(Duration::from_millis(50));
-                let _ = start_or_toggle_daemon_recording(&shared, RecordRequestParams::default());
+                let _ =
+                    start_or_toggle_daemon_recording(&shared_spawn, RecordRequestParams::default());
             }
             if c.deferred_prefs {
-                spawn_prefs_window(Arc::clone(&shared));
+                spawn_prefs_window(Arc::clone(&shared_spawn));
             }
-        });
-}
-
-fn handle_main_command(
-    shared: &Arc<Mutex<DaemonState>>,
-    c: &mut MainWindowCtx,
-    cmd: Option<MainCommand>,
-    shutdown_tx: &mpsc::Sender<()>,
-) -> WindowControl {
-    let Some(cmd) = cmd else {
-        return WindowControl::Redraw;
-    };
-    match cmd {
-        MainCommand::HideWindow => return WindowControl::Close,
-        MainCommand::ExitApp => {
-            let _ = shutdown_tx.send(());
-            return WindowControl::Close;
-        }
-        MainCommand::ActivateItem(id) => {
-            let (closes, pastes) = shared
-                .lock()
-                .map(|st| {
-                    (
-                        st.config.behavior.activate_closes,
-                        st.config.behavior.activate_pastes,
-                    )
-                })
-                .unwrap_or((true, true));
-            if closes {
-                c.deferred_activate = Some((id, pastes));
-                return WindowControl::Close;
-            }
-            let _ = activate_item_by_id(shared, id, pastes);
-        }
-        MainCommand::CopySelected(ids) => {
-            let _ = copy_items_by_ids(shared, &ids);
-            c.ui_state.status_notice = Some(String::from("已复制到系统剪贴板"));
-        }
-        MainCommand::DeleteItems(ids) => {
-            mutate_history(shared, |h, _| remove_items(h, &ids, false).0)
-        }
-        MainCommand::CreateTextItem { text } => mutate_history(shared, |h, st| {
-            push_item(
-                h,
-                text_draft(text.clone(), ItemSource::Manual),
-                &policy_from_config(&st.config),
-                now_epoch_ms(),
-            )
-            .state
-        }),
-        MainCommand::SaveEditItem { id, text } => mutate_history(shared, |h, _| {
-            edit_text_item(h, id, text.clone(), now_epoch_ms()).unwrap_or_else(|| h.clone())
-        }),
-        MainCommand::MoveItemUp(id) => mutate_history(shared, |h, _| move_up(h, id)),
-        MainCommand::MoveItemDown(id) => mutate_history(shared, |h, _| move_down(h, id)),
-        MainCommand::MoveItemToTop(id) => mutate_history(shared, |h, _| move_to_top(h, id)),
-        MainCommand::MoveItemToBottom(id) => mutate_history(shared, |h, _| move_to_bottom(h, id)),
-        MainCommand::TogglePin(id) => mutate_history(shared, |h, _| toggle_pin(h, id)),
-        MainCommand::ToggleStoring => {
-            c.ui_state.storing_enabled = set_daemon_storing(shared, None);
-        }
-        MainCommand::ShowClipboardContent => {
-            let snap = build_live_clipboard_snapshot(shared);
-            let (h, table) = shared
-                .lock()
-                .map(|st| {
-                    (
-                        st.history.clone(),
-                        app_table_from_config(&st.config.shortcuts.app).0,
-                    )
-                })
-                .unwrap_or_else(|_| (empty_history(), default_app_shortcut_table()));
-            let (next_ui, _) =
-                reduce_main_event(&c.ui_state, &h, MainEvent::OpenClipboardModal(snap), &table);
-            c.ui_state = next_ui;
-        }
-        MainCommand::SaveImageAsPng(id) => {
-            if let Ok(st) = shared.lock() {
-                if let Some(item) = st.history.items.iter().find(|it| it.id == id) {
-                    if let Ok(dest) = export_item_png_to_pictures(&st.store_paths, item) {
-                        c.ui_state.status_notice = Some(format!("已导出 PNG: {}", dest.display()));
-                    }
-                }
-            }
-        }
-        MainCommand::TriggerScreenshot => {
-            c.deferred_screenshot = true;
-            return WindowControl::Close;
-        }
-        MainCommand::ToggleVideoRecord => {
-            c.deferred_record = true;
-            return WindowControl::Close;
-        }
-        MainCommand::OpenVideoFile(id) => {
-            if let Some(path) = open_video_item_xdg(shared, id) {
-                c.ui_state.status_notice = Some(format!("已调用播放器打开: {path}"));
-            }
-        }
-        MainCommand::OpenPreferences => {
-            c.deferred_prefs = true;
-            return WindowControl::Close;
-        }
-        MainCommand::PersistWindowGeometry { width, height } => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.behavior.window_width = width;
-                st.config.behavior.window_height = height;
-                let _ = save_config_atomic(&st.config_path, &st.config);
-            }
-        }
-        MainCommand::PasteClipboardAsNewItem
-        | MainCommand::NewTextItem
-        | MainCommand::ShowItemContent(_)
-        | MainCommand::OpenItemContextMenu { .. } => {}
-    }
-    WindowControl::Redraw
-}
-
-fn mutate_history<F>(shared: &Arc<Mutex<DaemonState>>, f: F)
-where
-    F: Fn(&copyr_core::HistoryState, &DaemonState) -> copyr_core::HistoryState,
-{
-    if let Ok(mut st) = shared.lock() {
-        let next = f(&st.history, &st);
-        if save_history_and_gc(&st.store_paths, &next).is_ok() {
-            st.history = next;
+        })
+        .is_err()
+    {
+        if let Ok(mut st) = shared.lock() {
+            st.main_open = false;
+            st.main_close = None;
         }
     }
 }

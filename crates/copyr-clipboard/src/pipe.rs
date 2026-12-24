@@ -101,7 +101,7 @@ pub fn read_fd_with_timeout(
             return Err(ClipboardError::ReadTimeout(timeout.as_millis() as u64));
         }
 
-        let wait_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
         let mut pfd = libc::pollfd {
             fd: raw_fd,
             events: libc::POLLIN,
@@ -120,7 +120,11 @@ pub fn read_fd_with_timeout(
             return Err(ClipboardError::ReadTimeout(timeout.as_millis() as u64));
         }
 
-        let n = file.read(&mut chunk)?;
+        let n = match file.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(ClipboardError::PipeIo(err)),
+        };
         if n == 0 {
             break;
         }
@@ -133,6 +137,56 @@ pub fn read_fd_with_timeout(
     Ok(out)
 }
 
+/// Maximum payload size attempted inline on the Wayland dispatch thread before spawning a writer thread.
+pub const INLINE_PIPE_WRITE_MAX_BYTES: usize = 64 * 1024;
+
+/// Try writing a small payload (`<= 64 KiB`) to a peer pipe inline with `O_NONBLOCK` and zero thread spawn.
+/// Returns `Ok(())` when fully written (or peer closed), or `Err((fd, written))` when a background thread
+/// is needed to stream the remaining bytes.
+pub fn try_write_nonblocking_inline(
+    write_fd: OwnedFd,
+    bytes: &[u8],
+) -> Result<(), (OwnedFd, usize)> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if bytes.len() > INLINE_PIPE_WRITE_MAX_BYTES {
+        return Err((write_fd, 0));
+    }
+    let raw_fd = write_fd.as_raw_fd();
+    // SAFETY: `raw_fd` is owned by `write_fd`.
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+        // SAFETY: setting `O_NONBLOCK` on owned pipe fd.
+        let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+    let mut written = 0usize;
+    while written < bytes.len() {
+        // SAFETY: `raw_fd` is owned by `write_fd` and slice bounds are valid.
+        let n = unsafe {
+            libc::write(
+                raw_fd,
+                bytes.as_ptr().add(written).cast(),
+                bytes.len() - written,
+            )
+        };
+        if n > 0 {
+            written += n as usize;
+            continue;
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return Err((write_fd, written)),
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
 /// Write all `bytes` to `write_fd` reliably even when the peer sets `O_NONBLOCK`
 /// (as wlroots' XWayland `INCR` clipboard bridge does for >64 KiB PNG transfers).
 pub fn write_all_nonblocking_fd(
@@ -140,9 +194,26 @@ pub fn write_all_nonblocking_fd(
     bytes: &[u8],
     timeout: Duration,
 ) -> io::Result<()> {
+    write_slice_nonblocking_fd(write_fd, bytes, 0, timeout)
+}
+
+/// Write `bytes[start_offset..]` to `write_fd` reliably with `O_NONBLOCK` and `timeout`.
+pub fn write_slice_nonblocking_fd(
+    write_fd: OwnedFd,
+    bytes: &[u8],
+    start_offset: usize,
+    timeout: Duration,
+) -> io::Result<()> {
     let raw_fd = write_fd.as_raw_fd();
+    // Enforce O_NONBLOCK so a stalled peer on a blocking pipe can never bypass `timeout`.
+    // SAFETY: `raw_fd` is owned by `write_fd`.
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+        // SAFETY: setting `O_NONBLOCK` on owned pipe fd.
+        let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
     let deadline = Instant::now() + timeout;
-    let mut offset = 0usize;
+    let mut offset = start_offset.min(bytes.len());
 
     while offset < bytes.len() {
         // SAFETY: `raw_fd` is owned by `write_fd` and slice bounds are valid.
@@ -213,4 +284,23 @@ pub fn spawn_write_fd(write_fd: OwnedFd, bytes: Arc<Vec<u8>>) {
         .spawn(move || {
             let _ = write_all_nonblocking_fd(write_fd, &bytes, Duration::from_secs(15));
         });
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    #[test]
+    fn inline_nonblocking_write_handles_small_and_defers_large_payloads() {
+        let (rfd, wfd) = create_cloexec_pipe().expect("pipe");
+        let small = b"hello inline wayland clipboard";
+        assert!(try_write_nonblocking_inline(wfd, small).is_ok());
+        let got = read_fd_with_timeout(rfd, 1024, Duration::from_secs(1)).expect("read");
+        assert_eq!(got, small);
+
+        let (_rfd2, wfd2) = create_cloexec_pipe().expect("pipe2");
+        let large = vec![0x41u8; INLINE_PIPE_WRITE_MAX_BYTES + 1];
+        let deferred = try_write_nonblocking_inline(wfd2, &large);
+        assert!(matches!(deferred, Err((_, 0))));
+    }
 }

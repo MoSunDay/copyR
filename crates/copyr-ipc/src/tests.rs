@@ -308,3 +308,92 @@ fn parses_and_roundtrips_record_cli_and_video_ipc_messages() {
     assert_eq!(decode_ndjson_line::<IpcResponse>(&st_line).unwrap(), st);
     assert!(cli_help_text().contains("record"));
 }
+
+#[test]
+fn slow_ipc_request_does_not_block_concurrent_ping_or_shutdown() {
+    let dir = temp_ipc_dir("concurrent");
+    let paths = ipc_paths_in_dir(&dir);
+    let entered = Arc::new(Barrier::new(2));
+    let entered_srv = Arc::clone(&entered);
+
+    let (lock, server) = spawn_ipc_server(&paths, move |req| match req {
+        IpcRequest::Screenshot { .. } => {
+            entered_srv.wait();
+            thread::sleep(Duration::from_millis(220));
+            IpcResponse::Ok {
+                message: Some(String::from("slow-done")),
+            }
+        }
+        IpcRequest::Ping => IpcResponse::Ok {
+            message: Some(String::from("pong")),
+        },
+        _ => IpcResponse::Ok { message: None },
+    })
+    .expect("spawn server");
+
+    let sock_slow = paths.socket_path.clone();
+    let slow_join = thread::spawn(move || {
+        send_ipc_request(
+            &sock_slow,
+            &IpcRequest::Screenshot { full_screen: false },
+            Duration::from_secs(2),
+        )
+    });
+
+    entered.wait();
+    let t0 = Instant::now();
+    let ping = send_ipc_request(&paths.socket_path, &IpcRequest::Ping, DEFAULT_IPC_TIMEOUT)
+        .expect("concurrent ping");
+    let ping_ms = t0.elapsed().as_millis();
+    assert_eq!(
+        ping,
+        IpcResponse::Ok {
+            message: Some(String::from("pong"))
+        }
+    );
+    assert!(
+        ping_ms < 120,
+        "concurrent ping was blocked by slow request ({ping_ms}ms)"
+    );
+
+    let slow_resp = slow_join.join().expect("join slow").expect("slow ok");
+    assert_eq!(
+        slow_resp,
+        IpcResponse::Ok {
+            message: Some(String::from("slow-done"))
+        }
+    );
+
+    shutdown_ipc_server(server);
+    drop(lock);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oversized_ipc_response_returns_error_and_runtime_dir_is_0700() {
+    let dir = temp_ipc_dir("oversize-priv");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    let paths = ipc_paths_in_dir(&dir);
+    let (lock, server) = spawn_ipc_server(&paths, |_| IpcResponse::ItemText {
+        text: "x".repeat(MAX_IPC_LINE_BYTES + 64),
+    })
+    .expect("spawn");
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&paths.lock_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let resp = send_ipc_request(
+        &paths.socket_path,
+        &IpcRequest::Read { index: 0 },
+        DEFAULT_IPC_TIMEOUT,
+    )
+    .expect("structured error instead of EOF");
+    assert!(matches!(resp, IpcResponse::Error { ref code, .. } if code == "response_too_large"));
+    shutdown_ipc_server(server);
+    drop(lock);
+    let _ = fs::remove_dir_all(&dir);
+}

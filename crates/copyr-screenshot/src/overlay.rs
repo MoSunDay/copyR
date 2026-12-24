@@ -13,8 +13,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 use crate::frame::{CapturedFrame, PixelRect, ScreenshotError};
 use crate::overlay_dispatch::{init_overlay_state, OverlayResult, OverlayState};
 use crate::selection::{
-    logical_drag_to_physical_rect, precompute_backdrop, render_overlay_frame, OverlayOptions,
+    logical_drag_to_physical_rect, precompute_backdrop_for_options, OverlayOptions,
 };
+use crate::selection_delta::{merge_surface_damage, render_overlay_delta, SlotOverlayState};
 use crate::shm::{create_shm_mapping, mapping_as_mut_slice, ShmMapping};
 
 static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -113,7 +114,7 @@ pub fn select_region_on_frame(
     conn.flush()
         .map_err(|e| ScreenshotError::WaylandDispatch(e.to_string()))?;
 
-    let backdrop = precompute_backdrop(frame);
+    let backdrop = precompute_backdrop_for_options(frame, options.dim_background);
     let stride = frame
         .width
         .checked_mul(4)
@@ -128,42 +129,69 @@ pub fn select_region_on_frame(
     ];
 
     let hidpi_scale = frame.output.scale_x.max(frame.output.scale_y).max(1.0);
+    let mut slot_states = [SlotOverlayState::default(); 2];
+    let mut prev_commit_damage: Vec<PixelRect> = Vec::new();
+    let mut last_committed_slot: Option<usize> = None;
 
     while state.result == OverlayResult::Running {
         if state.configured && state.needs_redraw {
-            let slot_idx = if !state.slot_busy[0] {
-                0
+            let free_slot = if !state.slot_busy[0] {
+                Some(0)
             } else if !state.slot_busy[1] {
-                1
+                Some(1)
             } else {
-                0
+                None
             };
 
-            let selection = logical_drag_to_physical_rect(
-                &state.drag,
-                state.logical_width,
-                state.logical_height,
-                state.phys_width,
-                state.phys_height,
-            );
-            render_overlay_frame(
-                &backdrop,
-                selection,
-                options,
-                hidpi_scale,
-                mapping_as_mut_slice(&mut slots[slot_idx].mapping),
-            );
+            if let Some(slot_idx) = free_slot {
+                let selection = logical_drag_to_physical_rect(
+                    &state.drag,
+                    state.logical_width,
+                    state.logical_height,
+                    state.phys_width,
+                    state.phys_height,
+                );
+                let (next_slot_state, damage_rects) = render_overlay_delta(
+                    &backdrop,
+                    slot_states[slot_idx],
+                    selection,
+                    options,
+                    hidpi_scale,
+                    mapping_as_mut_slice(&mut slots[slot_idx].mapping),
+                );
+                slot_states[slot_idx] = next_slot_state;
+                // Bug #3: union with previous frame's damage when flipping slots (buffer age 2)
+                // so shrinking/reversing drags never leave stale pixels on compositor textures.
+                let flipped = last_committed_slot.is_some_and(|prev| prev != slot_idx);
+                let surface_damage =
+                    merge_surface_damage(&prev_commit_damage, &damage_rects, flipped);
 
-            if let Some(vp) = viewport.as_ref() {
-                vp.set_destination(state.logical_width as i32, state.logical_height as i32);
+                if let Some(vp) = viewport.as_ref() {
+                    vp.set_destination(state.logical_width as i32, state.logical_height as i32);
+                } else {
+                    surface.set_buffer_scale(hidpi_scale.round().max(1.0) as i32);
+                }
+                surface.attach(Some(&slots[slot_idx].buffer), 0, 0);
+                if surface_damage.is_empty() {
+                    surface.damage_buffer(0, 0, frame.width as i32, frame.height as i32);
+                } else {
+                    for dr in surface_damage {
+                        surface.damage_buffer(
+                            dr.x as i32,
+                            dr.y as i32,
+                            dr.width as i32,
+                            dr.height as i32,
+                        );
+                    }
+                }
+                surface.commit();
+                prev_commit_damage = damage_rects;
+                last_committed_slot = Some(slot_idx);
+                state.slot_busy[slot_idx] = true;
+                state.needs_redraw = false;
+                conn.flush()
+                    .map_err(|e| ScreenshotError::WaylandDispatch(e.to_string()))?;
             }
-            surface.attach(Some(&slots[slot_idx].buffer), 0, 0);
-            surface.damage_buffer(0, 0, frame.width as i32, frame.height as i32);
-            surface.commit();
-            state.slot_busy[slot_idx] = true;
-            state.needs_redraw = false;
-            conn.flush()
-                .map_err(|e| ScreenshotError::WaylandDispatch(e.to_string()))?;
         }
 
         queue
@@ -171,7 +199,9 @@ pub fn select_region_on_frame(
             .map_err(|e| ScreenshotError::WaylandDispatch(e.to_string()))?;
     }
 
-    // Tear down surface cleanly before returning so the desktop is immediately unfrozen.
+    // Tear down surface cleanly and sync with the compositor before returning so the desktop is
+    // immediately unfrozen and subsequent captures cannot grab a stale overlay frame.
+    let result = state.result;
     if let Some(dev) = state.cursor_device.take() {
         dev.destroy();
     }
@@ -184,9 +214,9 @@ pub fn select_region_on_frame(
         slot.buffer.destroy();
         slot.pool.destroy();
     }
-    let _ = conn.flush();
+    let _ = queue.roundtrip(&mut state);
 
-    match state.result {
+    match result {
         OverlayResult::Confirmed(rect) => Ok(Some(rect)),
         OverlayResult::Cancelled | OverlayResult::Running => Ok(None),
     }

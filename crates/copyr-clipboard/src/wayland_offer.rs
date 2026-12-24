@@ -1,7 +1,7 @@
 //! Pending Wayland offer reader, sensitive-content guard, and source-exit ownership takeover.
 
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wayland_client::{Connection, QueueHandle};
 
@@ -49,23 +49,28 @@ pub(crate) fn process_pending_selection(
                 return;
             }
             if has_unconditional_secret_mime(&mimes) {
+                *last_payload = None;
                 destroy_offer(offer);
                 let _ = event_tx.send(ClipboardEvent::SkippedSensitive);
                 return;
             }
             if has_password_hint_mime(&mimes) {
-                if let Ok(bytes) = read_offer_mime(
+                // Fail closed: if hint cannot be read or reports "secret", skip capture.
+                let is_secret = match read_offer_mime(
                     conn,
                     &offer,
                     PASSWORD_HINT_MIME,
                     64,
                     Duration::from_millis(300),
                 ) {
-                    if is_secret_hint_bytes(&bytes) {
-                        destroy_offer(offer);
-                        let _ = event_tx.send(ClipboardEvent::SkippedSensitive);
-                        return;
-                    }
+                    Ok(bytes) => is_secret_hint_bytes(&bytes),
+                    Err(_) => true,
+                };
+                if is_secret {
+                    *last_payload = None;
+                    destroy_offer(offer);
+                    let _ = event_tx.send(ClipboardEvent::SkippedSensitive);
+                    return;
                 }
             }
             match read_selected_payload(conn, &offer, &mimes, options) {
@@ -73,8 +78,11 @@ pub(crate) fn process_pending_selection(
                     *last_payload = Some(payload.clone());
                     let _ = event_tx.send(ClipboardEvent::Captured(payload));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    *last_payload = None;
+                }
                 Err(err) => {
+                    *last_payload = None;
                     let _ = event_tx.send(ClipboardEvent::Error(err.to_string()));
                 }
             }
@@ -94,12 +102,18 @@ fn read_selected_payload(
         return Ok(None);
     }
     let timeout = Duration::from_millis(options.read_timeout_ms);
+    let overall_deadline = Instant::now() + timeout;
     let mut last_err: Option<ClipboardError> = None;
 
     for choice in candidates {
+        // Bug #5: share one overall deadline across all candidate MIMEs and break immediately on ReadTimeout.
+        let remaining = overall_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_err.unwrap_or(ClipboardError::ReadTimeout(options.read_timeout_ms)));
+        }
         match choice {
             MimeChoice::Image { mime } => {
-                match read_offer_mime(conn, offer, &mime, options.max_payload_bytes, timeout) {
+                match read_offer_mime(conn, offer, &mime, options.max_payload_bytes, remaining) {
                     Ok(raw) if !raw.is_empty() => {
                         match normalize_image_to_png(&mime, &raw, options.max_payload_bytes) {
                             Ok(payload) => return Ok(Some(payload)),
@@ -107,11 +121,17 @@ fn read_selected_payload(
                         }
                     }
                     Ok(_) => continue,
-                    Err(err) => last_err = Some(err),
+                    Err(err) => {
+                        let timed_out = matches!(err, ClipboardError::ReadTimeout(_));
+                        last_err = Some(err);
+                        if timed_out {
+                            break;
+                        }
+                    }
                 }
             }
             MimeChoice::Text { mime } => {
-                match read_offer_mime(conn, offer, &mime, options.max_payload_bytes, timeout) {
+                match read_offer_mime(conn, offer, &mime, options.max_payload_bytes, remaining) {
                     Ok(raw) if !raw.is_empty() => {
                         let text = String::from_utf8_lossy(&raw).into_owned();
                         if !text.is_empty() {
@@ -119,7 +139,13 @@ fn read_selected_payload(
                         }
                     }
                     Ok(_) => continue,
-                    Err(err) => last_err = Some(err),
+                    Err(err) => {
+                        let timed_out = matches!(err, ClipboardError::ReadTimeout(_));
+                        last_err = Some(err);
+                        if timed_out {
+                            break;
+                        }
+                    }
                 }
             }
         }

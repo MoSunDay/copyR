@@ -98,7 +98,7 @@ fn draw_shortcut_section(
     pal: &ThemePalette,
     hits: &mut Vec<HitTarget<PrefsEvent>>,
 ) -> f32 {
-    if y >= clip_top - 24.0 && y + 24.0 <= clip_bottom {
+    if y >= clip_top && y + 24.0 <= clip_bottom {
         draw_text_line(pixmap, title, x + 2.0, y + 4.0, 12.5, w, pal.accent, scale);
     }
     y += 26.0;

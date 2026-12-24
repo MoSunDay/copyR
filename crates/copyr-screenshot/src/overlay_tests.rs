@@ -239,3 +239,92 @@ fn recording_mode_overlay_renders_crimson_border_and_rec_badge() {
         let _ = std::fs::write(dump, png);
     }
 }
+
+#[test]
+fn incremental_delta_matches_full_render_byte_for_byte_with_tiny_dirty_area() {
+    let (w, h) = (960u32, 640u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *px = [(i * 7) as u8, (i * 13) as u8, (i * 19) as u8, 255];
+    }
+    let frame = CapturedFrame {
+        output: OutputInfo {
+            name: String::from("eDP-1"),
+            description: String::new(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 640,
+            logical_height: 427,
+            physical_width: w,
+            physical_height: h,
+            scale_x: 1.5,
+            scale_y: 1.5,
+            transform: OutputTransform::Normal,
+        },
+        width: w,
+        height: h,
+        rgba,
+        protocol: CaptureProtocol::ExtImageCopyCaptureV1,
+    };
+    let backdrop = precompute_backdrop(&frame);
+    let mut opts = default_overlay_options();
+    opts.recording_mode = true;
+
+    let mut delta_buf = vec![0u8; (w * h * 4) as usize];
+    let mut full_buf = vec![0u8; (w * h * 4) as usize];
+    let mut slot_state = SlotOverlayState::default();
+
+    let sequence = [
+        None,
+        Some(PixelRect {
+            x: 100,
+            y: 80,
+            width: 300,
+            height: 200,
+        }),
+        Some(PixelRect {
+            x: 100,
+            y: 80,
+            width: 312,
+            height: 208,
+        }),
+        Some(PixelRect {
+            x: 100,
+            y: 80,
+            width: 280,
+            height: 190,
+        }),
+        Some(PixelRect {
+            x: 40,
+            y: 10,
+            width: 420,
+            height: 260,
+        }),
+        Some(PixelRect {
+            x: 500,
+            y: 300,
+            width: 380,
+            height: 280,
+        }),
+        None,
+    ];
+
+    for (step, sel) in sequence.iter().enumerate() {
+        let (next_state, dirty) =
+            render_overlay_delta(&backdrop, slot_state, *sel, opts, 1.5, &mut delta_buf);
+        slot_state = next_state;
+        render_overlay_frame(&backdrop, *sel, opts, 1.5, &mut full_buf);
+        assert_eq!(delta_buf, full_buf, "byte mismatch at drag step {step}");
+        if step == 2 {
+            let dirty_px: u64 = dirty
+                .iter()
+                .map(|r| u64::from(r.width) * u64::from(r.height))
+                .sum();
+            let full_px = u64::from(w) * u64::from(h);
+            assert!(
+                dirty_px * 10 < full_px,
+                "expected tiny dirty area on small drag delta, got {dirty_px}/{full_px}"
+            );
+        }
+    }
+}

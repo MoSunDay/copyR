@@ -1,5 +1,7 @@
 //! Pure data models and thumbnail decoder for the CopyQ-style main history window.
 
+use std::sync::Arc;
+
 use copyr_config::CopyrConfig;
 use copyr_core::{filter_items, ClipboardItem, HistoryState, ItemContent};
 use copyr_hotkeys::Shortcut;
@@ -9,12 +11,12 @@ use crate::main_overlays::{
     ClipboardSnapshotView, ContextMenuAction, ContextMenuState, DetailModal, PreviewZoomMode,
 };
 
-/// Decoded RGBA8 thumbnail ready for zero-copy HiDPI blitting in list & tray views.
+/// Decoded RGBA8 thumbnail backed by `Arc<[u8]>` for zero-copy HiDPI blitting & cache hits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedThumb {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
 }
 
 /// Immutable state snapshot of the main clipboard history window.
@@ -162,7 +164,7 @@ pub fn decode_png_thumb(png_bytes: &[u8]) -> Option<DecodedThumb> {
     Some(DecodedThumb {
         width,
         height,
-        rgba: rgba_img.into_raw(),
+        rgba: Arc::from(rgba_img.into_raw()),
     })
 }
 

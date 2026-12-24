@@ -20,17 +20,50 @@ fn aligns_even_dimensions_and_chooses_non_overlapping_hud_anchor() {
     assert_eq!(aligned.height % 2, 0);
     assert!(aligned.width >= MIN_VIDEO_DIM_PX && aligned.height >= MIN_VIDEO_DIM_PX);
 
-    // Region in top-right pushes HUD away from TopRight.
-    let top_right_region = PixelRect {
-        x: 2400,
+    // Centered small region leaves TopRight free for the HUD.
+    let center_region = PixelRect {
+        x: 600,
+        y: 400,
+        width: 800,
+        height: 600,
+    };
+    assert_eq!(
+        choose_hud_anchor(center_region, 2880, 1920, 1.5, 1.5),
+        Some(HudAnchor::TopRight)
+    );
+
+    // Region near top-right on 1.5x HiDPI (HUD footprint is 459x90px) pushes HUD to BottomRight.
+    let top_right_edge_region = PixelRect {
+        x: 2000,
         y: 0,
-        width: 480,
+        width: 440,
         height: 200,
     };
     assert_eq!(
-        choose_hud_anchor(top_right_region, 2880, 1920),
-        HudAnchor::BottomRight
+        choose_hud_anchor(top_right_edge_region, 2880, 1920, 1.5, 1.5),
+        Some(HudAnchor::BottomRight)
     );
+
+    // Large region covering all four corners (e.g. near-fullscreen 2876x1920) hides HUD completely.
+    let near_full_region = PixelRect {
+        x: 2,
+        y: 0,
+        width: 2876,
+        height: 1920,
+    };
+    assert_eq!(
+        choose_hud_anchor(near_full_region, 2880, 1920, 1.5, 1.5),
+        None
+    );
+
+    // Full-screen recording also hides HUD so it is never burned into the output MP4.
+    let full_region = PixelRect {
+        x: 0,
+        y: 0,
+        width: 2880,
+        height: 1920,
+    };
+    assert_eq!(choose_hud_anchor(full_region, 2880, 1920, 1.5, 1.5), None);
     assert_eq!(format_duration_mmss(65_400), "01:05");
 
     let reg1 = parse_region_spec("120,80 640x400").expect("slurp format");

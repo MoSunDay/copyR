@@ -1,21 +1,15 @@
 //! Pure Wayland `zwlr_layer_shell_v1` borderless instant popup host for `Alt+S` quick history menu.
 
-use std::os::fd::AsFd;
-
 use tiny_skia::Pixmap;
-use wayland_client::protocol::wl_shm;
 use wayland_client::{Connection, EventQueue};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::Layer,
     zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
 };
 
-use crate::canvas::pixmap_rgba_to_wl_argb8888;
+use crate::wayland_shm_pool::{destroy_shm_ring, render_and_commit_frame, ShmRing};
 use crate::wayland_win_state::{init_win_state, WinState, WindowInputEvent};
-use crate::wayland_window::{
-    alloc_window_shm, destroy_active_frame, shm_as_mut_slice, ActiveFrame, UiWindowError,
-    WindowControl,
-};
+use crate::wayland_window::{UiWindowError, WindowControl};
 
 /// Run a borderless `zwlr_layer_shell_v1` overlay popup (`Alt+S` quick history menu) with
 /// immediate exclusive keyboard capture, HiDPI fractional scaling, and zero X11 dependencies.
@@ -89,49 +83,29 @@ where
     conn.flush()
         .map_err(|e| UiWindowError::WaylandDispatch(e.to_string()))?;
 
-    let mut active_frame: Option<ActiveFrame> = None;
+    let mut shm_ring = ShmRing::default();
     let mut running = true;
     while running {
         if state.configured && state.needs_redraw {
             let lw = state.logical_width.max(240);
             let lh = state.logical_height.max(140);
             let scale = state.scale.clamp(1.0, 4.0);
-            let pw = ((lw as f32) * scale).round().max(1.0) as u32;
-            let ph = ((lh as f32) * scale).round().max(1.0) as u32;
-
-            let mut pixmap = Pixmap::new(pw, ph).ok_or(UiWindowError::PixmapAlloc(pw, ph))?;
-            render_fn(&mut pixmap, lw as f32, lh as f32, scale);
-
-            let stride = pw * 4;
-            let buf_len = (stride as usize) * (ph as usize);
-            let mut shm_map = alloc_window_shm(buf_len)?;
-            pixmap_rgba_to_wl_argb8888(&pixmap, shm_as_mut_slice(&mut shm_map));
-
-            let pool = shm.create_pool(shm_map.fd.as_fd(), buf_len as i32, &qh, ());
-            let buffer = pool.create_buffer(
-                0,
-                pw as i32,
-                ph as i32,
-                stride as i32,
-                wl_shm::Format::Argb8888,
+            if render_and_commit_frame(
+                &mut shm_ring,
+                &shm,
+                &surface,
+                viewport.as_ref(),
                 &qh,
-                (),
-            );
-            if let Some(vp) = viewport.as_ref() {
-                vp.set_destination(lw as i32, lh as i32);
+                &mut state,
+                lw,
+                lh,
+                scale,
+                &mut render_fn,
+            )? {
+                conn.flush()
+                    .map_err(|e| UiWindowError::WaylandDispatch(e.to_string()))?;
+                state.needs_redraw = false;
             }
-            surface.attach(Some(&buffer), 0, 0);
-            surface.damage_buffer(0, 0, pw as i32, ph as i32);
-            surface.commit();
-            conn.flush()
-                .map_err(|e| UiWindowError::WaylandDispatch(e.to_string()))?;
-            let prev = active_frame.replace(ActiveFrame {
-                buffer,
-                pool,
-                _shm: shm_map,
-            });
-            destroy_active_frame(prev);
-            state.needs_redraw = false;
         }
 
         queue
@@ -151,7 +125,7 @@ where
         }
     }
 
-    destroy_active_frame(active_frame);
+    destroy_shm_ring(&mut shm_ring);
     if let Some(ti) = text_input {
         ti.destroy();
     }

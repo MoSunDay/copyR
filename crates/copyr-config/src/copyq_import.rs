@@ -108,7 +108,7 @@ pub fn import_from_copyq_str(
 /// Normalize a CopyQ shortcut sequence like `ctrl+shift+x` or `alt+s` into canonical `Ctrl+Shift+X`.
 pub fn normalize_copyq_shortcut(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('"').trim();
-    if trimmed.is_empty() || trimmed.contains("\\x") {
+    if trimmed.is_empty() || trimmed.contains("\\x") || trimmed.starts_with('@') {
         return None;
     }
     let parts: Vec<String> = trimmed

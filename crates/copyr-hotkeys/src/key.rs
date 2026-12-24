@@ -112,17 +112,28 @@ pub enum HotkeyError {
     Io(String),
 }
 
-/// Parse a CopyQ-style shortcut string (e.g. `Ctrl+Shift+X`, `alt+s`, `Shift+F10`, `Del`).
+/// Parse a CopyQ-style shortcut string (e.g. `Ctrl+Shift+X`, `alt+s`, `Shift+F10`, `Del`, `Ctrl+Plus`).
 pub fn parse_shortcut(raw: &str) -> Result<Shortcut, HotkeyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(HotkeyError::Empty);
     }
+    if trimmed == "+" {
+        return Ok(Shortcut {
+            modifiers: MOD_NONE,
+            key: KeyCode::Char('+'),
+        });
+    }
+    let normalized = if let Some(prefix) = trimmed.strip_suffix("++") {
+        format!("{prefix}+Plus")
+    } else {
+        trimmed.to_string()
+    };
 
     let mut mods = MOD_NONE;
     let mut primary: Option<KeyCode> = None;
 
-    for token in trimmed.split('+').map(str::trim) {
+    for token in normalized.split('+').map(str::trim) {
         if token.is_empty() {
             continue;
         }
@@ -235,6 +246,7 @@ fn parse_key_code(token: &str) -> Result<KeyCode, HotkeyError> {
         "left" => Ok(KeyCode::Left),
         "right" => Ok(KeyCode::Right),
         "print" | "sysrq" | "printscreen" => Ok(KeyCode::Print),
+        "plus" | "+" => Ok(KeyCode::Char('+')),
         other => {
             let mut chars = other.chars();
             match (chars.next(), chars.next()) {
@@ -249,6 +261,7 @@ fn parse_key_code(token: &str) -> Result<KeyCode, HotkeyError> {
 
 fn format_key_code(code: KeyCode) -> String {
     match code {
+        KeyCode::Char('+') => String::from("Plus"),
         KeyCode::Char(ch) => ch.to_ascii_uppercase().to_string(),
         KeyCode::F1 => String::from("F1"),
         KeyCode::F2 => String::from("F2"),

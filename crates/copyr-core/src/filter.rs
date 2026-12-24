@@ -62,7 +62,7 @@ pub fn step_index(len: usize, current: Option<usize>, delta: isize) -> Option<us
     Some(wrapped)
 }
 
-fn normalize_token(token: &str, case_insensitive: bool) -> String {
+pub(crate) fn normalize_token(token: &str, case_insensitive: bool) -> String {
     if case_insensitive {
         token.to_lowercase()
     } else {
@@ -70,38 +70,138 @@ fn normalize_token(token: &str, case_insensitive: bool) -> String {
     }
 }
 
-fn item_matches_all(item: &ClipboardItem, tokens: &[String], case_insensitive: bool) -> bool {
-    let searchable = build_searchable_haystack(item, case_insensitive);
-    tokens.iter().all(|tok| searchable.contains(tok.as_str()))
+pub(crate) fn item_matches_all(
+    item: &ClipboardItem,
+    tokens: &[String],
+    case_insensitive: bool,
+) -> bool {
+    tokens
+        .iter()
+        .all(|tok| item_matches_token(item, tok.as_str(), case_insensitive))
 }
 
-fn build_searchable_haystack(item: &ClipboardItem, case_insensitive: bool) -> String {
-    let mut buf = match &item.content {
-        ItemContent::Text { body, .. } => body.clone(),
+fn format_dims_stack(buf: &mut [u8; 48], w: u32, h: u32, fps: Option<u32>) -> &str {
+    use std::io::Write;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = match fps {
+        Some(f) => write!(cur, "{w}x{h} {f}fps"),
+        None => write!(cur, "{w}x{h}"),
+    };
+    let len = cur.position() as usize;
+    std::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
+fn item_matches_token(item: &ClipboardItem, tok: &str, case_insensitive: bool) -> bool {
+    if item.pinned
+        && (contains_folded("pinned", tok, case_insensitive)
+            || contains_folded("置顶", tok, case_insensitive))
+    {
+        return true;
+    }
+    match &item.content {
+        ItemContent::Text { body, .. } => contains_folded(body, tok, case_insensitive),
         ItemContent::Image { meta } => {
-            let source_tag = if item.source == ItemSource::Screenshot {
-                "screenshot 截图"
-            } else {
-                ""
-            };
-            format!(
-                "image 图片 {} {}x{} {}",
-                meta.mime, meta.width, meta.height, source_tag
-            )
+            if contains_folded("image", tok, case_insensitive)
+                || contains_folded("图片", tok, case_insensitive)
+                || contains_folded(&meta.mime, tok, case_insensitive)
+            {
+                return true;
+            }
+            if item.source == ItemSource::Screenshot
+                && (contains_folded("screenshot", tok, case_insensitive)
+                    || contains_folded("截图", tok, case_insensitive))
+            {
+                return true;
+            }
+            let mut buf = [0u8; 48];
+            let dims = format_dims_stack(&mut buf, meta.width, meta.height, None);
+            contains_folded(dims, tok, case_insensitive)
         }
         ItemContent::Video { meta } => {
-            format!(
-                "video 视频 mp4 录屏 截视频 {} {}x{} {}fps {}",
-                meta.mime, meta.width, meta.height, meta.fps, meta.file_path
-            )
+            if contains_folded("video", tok, case_insensitive)
+                || contains_folded("视频", tok, case_insensitive)
+                || contains_folded("mp4", tok, case_insensitive)
+                || contains_folded("录屏", tok, case_insensitive)
+                || contains_folded("截视频", tok, case_insensitive)
+                || contains_folded(&meta.mime, tok, case_insensitive)
+                || contains_folded(&meta.file_path, tok, case_insensitive)
+            {
+                return true;
+            }
+            let mut buf = [0u8; 48];
+            let dims = format_dims_stack(&mut buf, meta.width, meta.height, Some(meta.fps));
+            contains_folded(dims, tok, case_insensitive)
         }
-    };
-    if item.pinned {
-        buf.push_str(" pinned 置顶");
     }
-    if case_insensitive {
-        buf.to_lowercase()
-    } else {
-        buf
+}
+
+/// True when no character in `tok` participates in Unicode case folding
+/// (e.g. CJK ideographs, Kana, Hangul, digits, punctuation).
+pub(crate) fn token_is_case_invariant(tok: &str) -> bool {
+    !tok.is_empty() && tok.chars().all(char_is_case_invariant)
+}
+
+fn char_is_case_invariant(c: char) -> bool {
+    if c.is_ascii() {
+        return !c.is_ascii_alphabetic();
     }
+    matches!(
+        c,
+        '\u{3000}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF01}'..='\u{FF20}'
+            | '\u{FF3B}'..='\u{FF40}'
+            | '\u{FF5B}'..='\u{FF65}'
+    )
+}
+
+/// Zero-allocation case-folded substring matcher (ASCII + CJK fast paths + Unicode fallback).
+fn contains_folded(haystack: &str, needle_normalized: &str, case_insensitive: bool) -> bool {
+    if needle_normalized.is_empty() {
+        return true;
+    }
+    if !case_insensitive {
+        return haystack.contains(needle_normalized);
+    }
+    if needle_normalized.is_ascii() {
+        let nb = needle_normalized.as_bytes();
+        let hb = haystack.as_bytes();
+        let nlen = nb.len();
+        if nlen <= hb.len() {
+            let first_lo = nb[0];
+            let first_hi = first_lo.to_ascii_uppercase();
+            let limit = hb.len() - nlen;
+            let mut i = 0usize;
+            while i <= limit {
+                let b = hb[i];
+                if (b == first_lo || b == first_hi) && hb[i..i + nlen].eq_ignore_ascii_case(nb) {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+        // Only U+212A ('K' -> "k") and U+0130 ('İ' -> "i\u{307}") fold from non-ASCII to ASCII.
+        if haystack.is_ascii() {
+            return false;
+        }
+        let has_special = (nb.contains(&b'k') && haystack.contains('\u{212A}'))
+            || (nb.contains(&b'i') && haystack.contains('\u{0130}'));
+        if !has_special {
+            return false;
+        }
+        return haystack.to_lowercase().contains(needle_normalized);
+    }
+    if haystack.is_ascii() {
+        return false;
+    }
+    if haystack.contains(needle_normalized) {
+        return true;
+    }
+    if token_is_case_invariant(needle_normalized) {
+        return false;
+    }
+    haystack.to_lowercase().contains(needle_normalized)
 }

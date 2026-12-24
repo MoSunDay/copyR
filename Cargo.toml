@@ -64,3 +64,50 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Keep global binary compact with opt-level = "z", while enabling full SIMD/auto-vectorization
+# (`opt-level = 3`) on hot pixel/codec/hashing/font crates for 2x-5x codec & blitting throughput.
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.ab_glyph]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.copyr-screenshot]
+opt-level = 3
+
+[profile.release.package.copyr-video]
+opt-level = 3
+
+[profile.release.package.copyr-ui]
+opt-level = 3
+
+[profile.release.package.copyr-store]
+opt-level = 3
+
+[profile.release.package.copyr-core]
+opt-level = 3

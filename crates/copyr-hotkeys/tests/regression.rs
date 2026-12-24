@@ -69,13 +69,13 @@ fn conflict_detection_flags_duplicate_app_bindings_and_clears_when_resolved() {
 fn multi_mode_dispatcher_isolates_search_inline_edit_tray_and_capture() {
     let table = default_app_shortcut_table();
 
-    // SearchInput preserves standard text editing Ctrl+C/V/A/X and Shift+letter typing.
+    // SearchInput preserves Shift+letter typing while allowing Ctrl+C/V/Del to act on selected items (Bug #3).
     let search_mode = UiInputMode::SearchInput {
         has_filter_text: true,
     };
     assert_eq!(
         resolve_app_action(parse_shortcut("Ctrl+C").unwrap(), None, search_mode, &table),
-        DispatchResult::PassToInput
+        DispatchResult::Action(AppAction::CopySelectedItems)
     );
     assert_eq!(
         resolve_app_action(

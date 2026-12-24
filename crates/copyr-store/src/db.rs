@@ -1,5 +1,6 @@
 //! SQLite WAL metadata index for clipboard history items.
 
+use std::collections::HashMap;
 use std::fs;
 
 use copyr_core::{
@@ -79,11 +80,12 @@ fn ensure_video_columns(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Load the full clipboard history snapshot ordered by `position ASC`.
-pub fn load_history(paths: &StorePaths) -> Result<HistoryState, StoreError> {
-    let conn = open_db(paths)?;
+/// Load history items and their persisted sparse `position` values in a single SQLite query.
+pub(crate) fn load_history_with_positions(
+    conn: &Connection,
+) -> Result<(HistoryState, HashMap<u64, i64>), StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT id, content_hash, kind, text_body, img_width, img_height,
+        "SELECT id, position, content_hash, kind, text_body, img_width, img_height,
                 img_byte_len, img_mime, video_duration_ms, video_fps, video_frames, video_path,
                 pinned, source, created_at_ms, updated_at_ms
          FROM history_items
@@ -91,31 +93,44 @@ pub fn load_history(paths: &StorePaths) -> Result<HistoryState, StoreError> {
     )?;
 
     let rows = stmt.query_map([], |row| {
-        Ok(RawRow {
-            id: row.get::<_, i64>(0)?,
-            content_hash: row.get::<_, String>(1)?,
-            kind: row.get::<_, String>(2)?,
-            text_body: row.get::<_, Option<String>>(3)?,
-            img_width: row.get::<_, Option<i64>>(4)?,
-            img_height: row.get::<_, Option<i64>>(5)?,
-            img_byte_len: row.get::<_, Option<i64>>(6)?,
-            img_mime: row.get::<_, Option<String>>(7)?,
-            video_duration_ms: row.get::<_, Option<i64>>(8)?,
-            video_fps: row.get::<_, Option<i64>>(9)?,
-            video_frames: row.get::<_, Option<i64>>(10)?,
-            video_path: row.get::<_, Option<String>>(11)?,
-            pinned: row.get::<_, i64>(12)?,
-            source: row.get::<_, String>(13)?,
-            created_at_ms: row.get::<_, i64>(14)?,
-            updated_at_ms: row.get::<_, i64>(15)?,
-        })
+        Ok((
+            row.get::<_, i64>(1)?,
+            RawRow {
+                id: row.get::<_, i64>(0)?,
+                content_hash: row.get::<_, String>(2)?,
+                kind: row.get::<_, String>(3)?,
+                text_body: row.get::<_, Option<String>>(4)?,
+                img_width: row.get::<_, Option<i64>>(5)?,
+                img_height: row.get::<_, Option<i64>>(6)?,
+                img_byte_len: row.get::<_, Option<i64>>(7)?,
+                img_mime: row.get::<_, Option<String>>(8)?,
+                video_duration_ms: row.get::<_, Option<i64>>(9)?,
+                video_fps: row.get::<_, Option<i64>>(10)?,
+                video_frames: row.get::<_, Option<i64>>(11)?,
+                video_path: row.get::<_, Option<String>>(12)?,
+                pinned: row.get::<_, i64>(13)?,
+                source: row.get::<_, String>(14)?,
+                created_at_ms: row.get::<_, i64>(15)?,
+                updated_at_ms: row.get::<_, i64>(16)?,
+            },
+        ))
     })?;
 
     let mut items = Vec::new();
-    for raw in rows {
-        items.push(decode_row(raw?)?);
+    let mut positions = HashMap::new();
+    for entry in rows {
+        let (pos, raw) = entry?;
+        let item = decode_row(raw)?;
+        positions.insert(item.id, pos);
+        items.push(item);
     }
-    Ok(from_items(items))
+    Ok((from_items(items), positions))
+}
+
+/// Load the full clipboard history snapshot ordered by `position ASC`.
+pub fn load_history(paths: &StorePaths) -> Result<HistoryState, StoreError> {
+    let conn = open_db(paths)?;
+    Ok(load_history_with_positions(&conn)?.0)
 }
 
 /// Atomically persist the full history snapshot inside a single SQLite transaction.
@@ -177,7 +192,7 @@ pub fn save_history(paths: &StorePaths, state: &HistoryState) -> Result<(), Stor
             stmt.execute(params![
                 item.id as i64,
                 pos as i64,
-                &item.content_hash,
+                item.content_hash.as_str(),
                 kind,
                 text_body,
                 w,
@@ -263,8 +278,8 @@ fn decode_row(raw: RawRow) -> Result<ClipboardItem, StoreError> {
             let (char_count, line_count) = text_metrics(&body);
             let preview = make_text_preview(&body, DEFAULT_PREVIEW_CHARS, DEFAULT_PREVIEW_LINES);
             ItemContent::Text {
-                body,
-                preview,
+                body: body.into(),
+                preview: preview.into(),
                 char_count,
                 line_count,
             }
@@ -294,7 +309,7 @@ fn decode_row(raw: RawRow) -> Result<ClipboardItem, StoreError> {
                     width,
                     height,
                     byte_len,
-                    mime,
+                    mime: mime.into(),
                 },
             }
         }
@@ -338,8 +353,8 @@ fn decode_row(raw: RawRow) -> Result<ClipboardItem, StoreError> {
                     frame_count,
                     fps,
                     byte_len,
-                    mime,
-                    file_path,
+                    mime: mime.into(),
+                    file_path: file_path.into(),
                 },
             }
         }
@@ -354,7 +369,7 @@ fn decode_row(raw: RawRow) -> Result<ClipboardItem, StoreError> {
     Ok(ClipboardItem {
         id: u64::try_from(raw.id)
             .map_err(|_| StoreError::CorruptRow(format!("negative id {}", raw.id)))?,
-        content_hash: raw.content_hash,
+        content_hash: raw.content_hash.into(),
         content,
         pinned: raw.pinned != 0,
         source: decode_source(&raw.source),
@@ -363,7 +378,7 @@ fn decode_row(raw: RawRow) -> Result<ClipboardItem, StoreError> {
     })
 }
 
-fn encode_source(source: ItemSource) -> &'static str {
+pub(crate) fn encode_source(source: ItemSource) -> &'static str {
     match source {
         ItemSource::Clipboard => "clipboard",
         ItemSource::Screenshot => "screenshot",

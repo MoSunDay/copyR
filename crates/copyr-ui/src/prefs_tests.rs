@@ -170,4 +170,41 @@ fn renders_all_three_tabs_and_capture_modal_at_1_5x_hidpi_with_hit_targets() {
     assert!(modal_hits
         .iter()
         .any(|t| t.event == PrefsEvent::CaptureCancel));
+
+    // IME multi-char filter push and clamped scroll must keep header tabs clear of overflow.
+    let (s_ime, _) = reduce_prefs_event(&state, PrefsEvent::FilterPushStr(String::from("录屏")));
+    assert_eq!(s_ime.shortcut_filter, "录屏");
+    let (s_tab, _) = reduce_prefs_event(
+        &state,
+        PrefsEvent::SelectTab(PrefsTab::HistoryAndScreenshot),
+    );
+    let (s_scrolled, _) = reduce_prefs_event(&s_tab, PrefsEvent::ScrollBy(99_999.0));
+    assert!(s_scrolled.scroll_y <= 400.0);
+    let hits_scrolled = render_prefs_window(&mut pixmap, w, h, scale, &s_scrolled);
+    let gen_tab = hits_scrolled
+        .iter()
+        .find(|t| t.event == PrefsEvent::SelectTab(PrefsTab::General))
+        .expect("general tab hit");
+    assert_eq!(
+        hit_test(
+            &hits_scrolled,
+            gen_tab.rect.x + gen_tab.rect.w * 0.5,
+            gen_tab.rect.y + gen_tab.rect.h * 0.5,
+        ),
+        Some(PrefsEvent::SelectTab(PrefsTab::General))
+    );
+
+    // Bug #8: CaptureClearPending + CaptureConfirm removes the existing shortcut binding.
+    let (cleared_modal, _) = reduce_prefs_event(&with_modal, PrefsEvent::CaptureClearPending);
+    let (unbound_state, _) = reduce_prefs_event(&cleared_modal, PrefsEvent::CaptureConfirm);
+    assert!(unbound_state.dirty);
+    assert!(unbound_state
+        .global_table
+        .get(&GlobalAction::ShowTrayMenu)
+        .is_none_or(|v| v.is_empty()));
+
+    // Bug #28: WindowResized updates max scroll limit for shorter windows.
+    let (short_win, _) = reduce_prefs_event(&s_tab, PrefsEvent::WindowResized { height: 320.0 });
+    let (short_scroll, _) = reduce_prefs_event(&short_win, PrefsEvent::ScrollBy(99_999.0));
+    assert!(short_scroll.scroll_y > s_scrolled.scroll_y);
 }

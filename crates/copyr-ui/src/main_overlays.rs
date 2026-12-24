@@ -1,15 +1,18 @@
 //! Pure models, metadata formatters, text wrapper, and PNG export helpers for `F2`/`F7`/`F4` overlays.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use copyr_core::{ClipboardItem, HistoryState, ItemContent, ItemSource};
 
 use crate::main_model::{
     format_byte_size, format_short_time, DecodedThumb, MainCommand, MainViewState,
 };
-use crate::text::measure_text;
 
 /// Image zoom mode inside the collapsible `F7` preview pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,9 +73,9 @@ pub enum ContextMenuAction {
 /// Return the core high-frequency context menu entries tailored to `item`.
 pub fn build_context_menu_entries(item: &ClipboardItem) -> Vec<(&'static str, ContextMenuAction)> {
     let pin_label = if item.pinned {
-        "取消置顶 (Alt+P)"
+        "取消置顶 (Ctrl+Shift+P)"
     } else {
-        "置顶条目 (Alt+P)"
+        "置顶条目 (Ctrl+Shift+P)"
     };
     let fourth = match item.content {
         ItemContent::Text { .. } => ("编辑文本 (F2)", ContextMenuAction::EditText),
@@ -108,8 +111,13 @@ pub fn apply_context_menu_action(
                 if let ItemContent::Text { body, .. } = &item.content {
                     state.creating_new_item = false;
                     state.editing_item_id = Some(id);
-                    state.edit_buffer = body.clone();
+                    state.edit_buffer = body.to_string();
                     state.filter_focused = false;
+                    let filtered = crate::main_model::visible_items(&state, history);
+                    if let Some(pos) = filtered.iter().position(|(_, it)| it.id == id) {
+                        state.selected_pos = pos;
+                    }
+                    crate::main_key_state::ensure_selected_visible(&mut state, &filtered);
                 }
             }
             None
@@ -136,8 +144,8 @@ pub fn source_label(source: ItemSource) -> &'static str {
 pub fn build_item_metadata_rows(item: &ClipboardItem) -> Vec<(String, String)> {
     let mime = match &item.content {
         ItemContent::Text { .. } => String::from("text/plain; charset=utf-8"),
-        ItemContent::Image { meta } => meta.mime.clone(),
-        ItemContent::Video { meta } => meta.mime.clone(),
+        ItemContent::Image { meta } => meta.mime.to_string(),
+        ItemContent::Video { meta } => meta.mime.to_string(),
     };
     let short_digest: String = item.content_hash.chars().take(16).collect();
     let mut rows = vec![
@@ -196,7 +204,7 @@ pub fn build_item_metadata_rows(item: &ClipboardItem) -> Vec<(String, String)> {
                     format_byte_size(meta.byte_len)
                 ),
             ));
-            rows.push((String::from("MP4 路径"), meta.file_path.clone()));
+            rows.push((String::from("MP4 路径"), meta.file_path.to_string()));
         }
     }
     rows
@@ -251,33 +259,84 @@ pub fn build_clipboard_modal_rows(snap: &ClipboardSnapshotView) -> Vec<(String, 
     }
 }
 
-/// Wrap text into visual lines fitting within `max_width` logical pixels (CJK & ASCII safe).
-pub fn wrap_text_lines(text: &str, max_width: f32, font_size: f32) -> Vec<String> {
+/// Compute `O(N)` byte ranges of wrapped visual lines fitting within `max_width` logical px.
+pub fn wrap_text_ranges(text: &str, max_width: f32, font_size: f32) -> Vec<Range<usize>> {
     let limit = max_width.max(40.0);
     let mut out = Vec::new();
+    let mut base = 0usize;
     for raw_line in text.split('\n') {
-        if raw_line.is_empty() {
-            out.push(String::new());
+        let line_len = raw_line.len();
+        if line_len == 0 {
+            out.push(base..base);
+            base += 1;
             continue;
         }
-        let mut current = String::new();
-        for ch in raw_line.chars() {
-            let candidate = format!("{current}{ch}");
-            if !current.is_empty() && measure_text(&candidate, font_size) > limit {
-                out.push(current);
-                current = ch.to_string();
+        let mut start = 0usize;
+        let mut cur_w = 0.0f32;
+        crate::text::for_each_char_advance(raw_line, font_size, |idx, _ch, adv| {
+            if idx > start && cur_w + adv > limit {
+                out.push((base + start)..(base + idx));
+                start = idx;
+                cur_w = adv;
             } else {
-                current.push(ch);
+                cur_w += adv;
             }
-        }
-        if !current.is_empty() {
-            out.push(current);
-        }
+        });
+        out.push((base + start)..(base + line_len));
+        base += line_len + 1;
     }
     if out.is_empty() {
-        out.push(String::new());
+        out.push(0..0);
     }
     out
+}
+
+/// Cached `O(N)` line-range wrapper keyed by a precomputed 64-byte `content_key` (avoids hashing 1 MiB text).
+pub fn wrap_text_ranges_cached_keyed(
+    content_key: &str,
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+) -> Arc<Vec<Range<usize>>> {
+    type CacheSlot = (u64, usize, u32, u16, Arc<Vec<Range<usize>>>);
+    static WRAP_CACHE: OnceLock<Mutex<Option<CacheSlot>>> = OnceLock::new();
+    let width_q = (max_width.max(40.0) * 2.0).round() as u32;
+    let size_q = (font_size * 4.0).round() as u16;
+    let mut hasher = DefaultHasher::new();
+    content_key.hash(&mut hasher);
+    let digest = hasher.finish();
+    let len = text.len();
+
+    let cache = WRAP_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((h, l, wq, sq, ranges)) = guard.as_ref() {
+            if *h == digest && *l == len && *wq == width_q && *sq == size_q {
+                return Arc::clone(ranges);
+            }
+        }
+    }
+    let computed = Arc::new(wrap_text_ranges(text, max_width, font_size));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((digest, len, width_q, size_q, Arc::clone(&computed)));
+    }
+    computed
+}
+
+/// Cached `O(N)` line-range wrapper for callers without an external `content_hash`.
+pub fn wrap_text_ranges_cached(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+) -> Arc<Vec<Range<usize>>> {
+    wrap_text_ranges_cached_keyed(text, text, max_width, font_size)
+}
+
+/// Wrap text into visual lines fitting within `max_width` logical pixels (`O(N)`, CJK & ASCII safe).
+pub fn wrap_text_lines(text: &str, max_width: f32, font_size: f32) -> Vec<String> {
+    wrap_text_ranges(text, max_width, font_size)
+        .into_iter()
+        .map(|r| text[r].to_string())
+        .collect()
 }
 
 /// Default filename for exporting a screenshot/image item to PNG.

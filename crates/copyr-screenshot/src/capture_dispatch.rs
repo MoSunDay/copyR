@@ -22,7 +22,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 };
 
 use crate::capture_state::{CaptureState, RawOutput};
-use crate::frame::{transform_from_wl, OutputTransform};
+use crate::frame::{transform_from_wl, OutputTransform, WlrBufferCandidate};
 
 impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
     fn event(
@@ -88,13 +88,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
                         ));
                 }
                 "zwlr_screencopy_manager_v1" if state.wlr_screencopy_mgr.is_none() => {
+                    let ver = version.min(3);
+                    state.wlr_version = ver;
                     state.wlr_screencopy_mgr =
-                        Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(
-                            name,
-                            version.min(3),
-                            qh,
-                            (),
-                        ));
+                        Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(name, ver, qh, ()));
                 }
                 _ => {}
             }
@@ -253,10 +250,17 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for CaptureState {
                 height,
                 stride,
             } => {
-                state.wlr.shm_format = Some(fmt);
-                state.wlr.width = width;
-                state.wlr.height = height;
-                state.wlr.stride = stride;
+                state.wlr.buffers.push(WlrBufferCandidate {
+                    format: fmt,
+                    width,
+                    height,
+                    stride,
+                });
+                if state.wlr_version < 3 {
+                    state.wlr.buffer_ready = true;
+                }
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => {
                 state.wlr.buffer_ready = true;
             }
             zwlr_screencopy_frame_v1::Event::Flags {

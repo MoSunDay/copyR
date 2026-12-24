@@ -44,11 +44,16 @@ pub enum WindowInputEvent {
         x: f32,
         y: f32,
     },
-    ScrollVertical(f32),
+    ScrollVertical {
+        delta: f32,
+        x: f32,
+        y: f32,
+    },
     Resized {
         width: u32,
         height: u32,
     },
+    Focused,
     Unfocused,
     CloseRequested,
 }
@@ -79,6 +84,8 @@ pub(crate) struct WinState {
     pub last_click: Option<(Instant, f32, f32)>,
     pub pending_events: Vec<WindowInputEvent>,
     pub needs_redraw: bool,
+    pub ring_generation: u64,
+    pub slot_busy: [bool; 2],
 }
 
 pub(crate) fn init_win_state(width: u32, height: u32) -> WinState {
@@ -107,6 +114,8 @@ pub(crate) fn init_win_state(width: u32, height: u32) -> WinState {
         last_click: None,
         pending_events: Vec::new(),
         needs_redraw: true,
+        ring_generation: 0,
+        slot_busy: [false, false],
     }
 }
 
@@ -209,8 +218,10 @@ impl Dispatch<XdgSurface, ()> for WinState {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
-            state.configured = true;
-            state.needs_redraw = true;
+            if !state.configured {
+                state.configured = true;
+                state.needs_redraw = true;
+            }
         }
     }
 }
@@ -256,6 +267,8 @@ impl Dispatch<XdgToplevel, ()> for WinState {
                     .any(|c| u32::from_ne_bytes(*c) == xdg_toplevel::State::Activated as u32);
                 if state.was_activated && !activated {
                     state.pending_events.push(WindowInputEvent::Unfocused);
+                } else if !state.was_activated && activated {
+                    state.pending_events.push(WindowInputEvent::Focused);
                 }
                 state.was_activated = activated;
             }

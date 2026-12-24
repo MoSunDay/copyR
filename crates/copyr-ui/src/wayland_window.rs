@@ -1,18 +1,21 @@
 //! Pure Wayland `xdg_wm_base` native window host (zero X11, fractional HiDPI via `wp_viewporter`).
 
-use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::ptr::{self, NonNull};
-use std::slice;
+use std::os::fd::AsRawFd;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tiny_skia::Pixmap;
-use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, EventQueue};
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 
-use crate::canvas::pixmap_rgba_to_wl_argb8888;
+use crate::canvas_fast::PhysRect;
+pub use crate::wayland_shm_pool::{
+    create_window_close_pair, request_window_close, request_window_redraw, window_redraw_pending,
+    WindowCloseHandle, WindowCloseReceiver,
+};
+use crate::wayland_shm_pool::{destroy_shm_ring, render_and_commit_frame_dirty, ShmRing};
 use crate::wayland_win_state::{init_win_state, WinState, WindowInputEvent};
 
 /// Errors returned by the pure Wayland UI window host.
@@ -38,19 +41,6 @@ pub enum WindowControl {
     Close,
 }
 
-pub(crate) struct ActiveFrame {
-    pub buffer: wl_buffer::WlBuffer,
-    pub pool: wl_shm_pool::WlShmPool,
-    pub _shm: WindowShm,
-}
-
-pub(crate) fn destroy_active_frame(frame: Option<ActiveFrame>) {
-    if let Some(old) = frame {
-        old.buffer.destroy();
-        old.pool.destroy();
-    }
-}
-
 /// Run a pure Wayland `xdg_toplevel` window with fractional HiDPI scaling (`wp_fractional_scale_v1`
 /// + `wp_viewporter`), `xkbcommon` keyboard decoding, `zwp_text_input_v3` IME, and pointer events.
 pub fn run_wayland_window<R, H>(
@@ -58,11 +48,96 @@ pub fn run_wayland_window<R, H>(
     title: &str,
     init_width: u32,
     init_height: u32,
+    render_fn: R,
+    handle_event: H,
+) -> Result<(), UiWindowError>
+where
+    R: FnMut(&mut Pixmap, f32, f32, f32),
+    H: FnMut(WindowInputEvent) -> WindowControl,
+{
+    run_wayland_window_controllable(
+        app_id,
+        title,
+        init_width,
+        init_height,
+        None,
+        render_fn,
+        handle_event,
+    )
+}
+
+/// Run a pure Wayland `xdg_toplevel` window that also responds immediately to [`WindowCloseReceiver`].
+pub fn run_wayland_window_controllable<R, H>(
+    app_id: &str,
+    title: &str,
+    init_width: u32,
+    init_height: u32,
+    close_rx: Option<WindowCloseReceiver>,
+    render_fn: R,
+    handle_event: H,
+) -> Result<(), UiWindowError>
+where
+    R: FnMut(&mut Pixmap, f32, f32, f32),
+    H: FnMut(WindowInputEvent) -> WindowControl,
+{
+    run_wayland_window_with_delay(
+        app_id,
+        title,
+        init_width,
+        init_height,
+        close_rx,
+        0,
+        render_fn,
+        handle_event,
+    )
+}
+
+/// Run a pure Wayland `xdg_toplevel` window with external close signal and unfocus debounce delay.
+#[allow(clippy::too_many_arguments)]
+pub fn run_wayland_window_with_delay<R, H>(
+    app_id: &str,
+    title: &str,
+    init_width: u32,
+    init_height: u32,
+    close_rx: Option<WindowCloseReceiver>,
+    unfocus_delay_ms: u64,
+    mut render_fn: R,
+    handle_event: H,
+) -> Result<(), UiWindowError>
+where
+    R: FnMut(&mut Pixmap, f32, f32, f32),
+    H: FnMut(WindowInputEvent) -> WindowControl,
+{
+    run_wayland_window_dirty(
+        app_id,
+        title,
+        init_width,
+        init_height,
+        close_rx,
+        unfocus_delay_ms,
+        move |pm, w, h, s| {
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            render_fn(pm, w, h, s);
+            Vec::new()
+        },
+        handle_event,
+    )
+}
+
+/// Run a pure Wayland `xdg_toplevel` window supporting partial dirty-rect rendering and `damage_buffer`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_wayland_window_dirty<R, H>(
+    app_id: &str,
+    title: &str,
+    init_width: u32,
+    init_height: u32,
+    close_rx: Option<WindowCloseReceiver>,
+    unfocus_delay_ms: u64,
     mut render_fn: R,
     mut handle_event: H,
 ) -> Result<(), UiWindowError>
 where
-    R: FnMut(&mut Pixmap, f32, f32, f32),
+    R: FnMut(&mut Pixmap, f32, f32, f32) -> Vec<PhysRect>,
     H: FnMut(WindowInputEvent) -> WindowControl,
 {
     let conn =
@@ -122,69 +197,87 @@ where
     conn.flush()
         .map_err(|e| UiWindowError::WaylandDispatch(e.to_string()))?;
 
-    let mut active_frame: Option<ActiveFrame> = None;
+    let mut shm_ring = ShmRing::default();
+    let mut unfocus_deadline: Option<Instant> = None;
     let mut running = true;
     while running {
+        if close_rx
+            .as_ref()
+            .is_some_and(|rx| rx.closed.load(Ordering::Acquire))
+        {
+            break;
+        }
         if state.configured && state.needs_redraw {
             let lw = state.logical_width.max(320);
             let lh = state.logical_height.max(240);
             let scale = state.scale.clamp(1.0, 4.0);
-            let pw = ((lw as f32) * scale).round().max(1.0) as u32;
-            let ph = ((lh as f32) * scale).round().max(1.0) as u32;
-
-            let mut pixmap = Pixmap::new(pw, ph).ok_or(UiWindowError::PixmapAlloc(pw, ph))?;
-            render_fn(&mut pixmap, lw as f32, lh as f32, scale);
-
-            let stride = pw * 4;
-            let buf_len = (stride as usize) * (ph as usize);
-            let mut shm_map = alloc_window_shm(buf_len)?;
-            pixmap_rgba_to_wl_argb8888(&pixmap, shm_as_mut_slice(&mut shm_map));
-
-            let pool = shm.create_pool(shm_map.fd.as_fd(), buf_len as i32, &qh, ());
-            let buffer = pool.create_buffer(
-                0,
-                pw as i32,
-                ph as i32,
-                stride as i32,
-                wl_shm::Format::Argb8888,
+            if render_and_commit_frame_dirty(
+                &mut shm_ring,
+                &shm,
+                &surface,
+                viewport.as_ref(),
                 &qh,
-                (),
-            );
-            if let Some(vp) = viewport.as_ref() {
-                vp.set_destination(lw as i32, lh as i32);
+                &mut state,
+                lw,
+                lh,
+                scale,
+                &mut render_fn,
+            )? {
+                conn.flush()
+                    .map_err(|e| UiWindowError::WaylandDispatch(e.to_string()))?;
+                state.needs_redraw = false;
             }
-            surface.attach(Some(&buffer), 0, 0);
-            surface.damage_buffer(0, 0, pw as i32, ph as i32);
-            surface.commit();
-            conn.flush()
-                .map_err(|e| UiWindowError::WaylandDispatch(e.to_string()))?;
-            let prev = active_frame.replace(ActiveFrame {
-                buffer,
-                pool,
-                _shm: shm_map,
-            });
-            destroy_active_frame(prev);
-            state.needs_redraw = false;
         }
 
-        queue
-            .blocking_dispatch(&mut state)
-            .map_err(|e| UiWindowError::WaylandDispatch(e.to_string()))?;
+        let poll_timeout_ms = unfocus_deadline.map(|dl| {
+            dl.saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32
+        });
+        if !poll_window_events(
+            &conn,
+            &mut queue,
+            &mut state,
+            close_rx.as_ref(),
+            poll_timeout_ms,
+        )? {
+            break;
+        }
 
         let events = std::mem::take(&mut state.pending_events);
         for ev in events {
-            match handle_event(ev) {
+            match ev {
+                WindowInputEvent::Focused => {
+                    unfocus_deadline = None;
+                    continue;
+                }
+                WindowInputEvent::Unfocused if unfocus_delay_ms > 0 => {
+                    unfocus_deadline.get_or_insert_with(|| {
+                        Instant::now() + Duration::from_millis(unfocus_delay_ms)
+                    });
+                    continue;
+                }
+                other => match handle_event(other) {
+                    WindowControl::Continue => {}
+                    WindowControl::Redraw => state.needs_redraw = true,
+                    WindowControl::Close => {
+                        running = false;
+                        break;
+                    }
+                },
+            }
+        }
+        if running && unfocus_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            unfocus_deadline = None;
+            match handle_event(WindowInputEvent::Unfocused) {
                 WindowControl::Continue => {}
                 WindowControl::Redraw => state.needs_redraw = true,
-                WindowControl::Close => {
-                    running = false;
-                    break;
-                }
+                WindowControl::Close => running = false,
             }
         }
     }
 
-    destroy_active_frame(active_frame);
+    destroy_shm_ring(&mut shm_ring);
     if let Some(ti) = text_input {
         ti.destroy();
     }
@@ -204,54 +297,80 @@ where
     Ok(())
 }
 
-pub(crate) struct WindowShm {
-    pub fd: OwnedFd,
-    ptr: NonNull<u8>,
-    len: usize,
-}
-
-pub(crate) fn shm_as_mut_slice(shm: &mut WindowShm) -> &mut [u8] {
-    // SAFETY: `ptr` points to `len` valid mmap'd bytes uniquely owned by `shm`.
-    unsafe { slice::from_raw_parts_mut(shm.ptr.as_ptr(), shm.len) }
-}
-
-impl Drop for WindowShm {
-    fn drop(&mut self) {
-        // SAFETY: `ptr` and `len` match the `mmap` allocation in `alloc_window_shm`.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.len);
+fn poll_window_events(
+    conn: &Connection,
+    queue: &mut EventQueue<WinState>,
+    state: &mut WinState,
+    close_rx: Option<&WindowCloseReceiver>,
+    timeout_ms: Option<i32>,
+) -> Result<bool, UiWindowError> {
+    if close_rx.is_some_and(|rx| rx.closed.load(Ordering::Acquire)) {
+        return Ok(false);
+    }
+    if close_rx.is_some_and(|rx| rx.redraw.swap(false, Ordering::AcqRel)) {
+        state.needs_redraw = true;
+        return Ok(true);
+    }
+    let _ = conn.flush();
+    if let Some(guard) = queue.prepare_read() {
+        let mut pfds = [
+            libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: close_rx.map_or(-1, |rx| rx.wake_rx.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if close_rx.is_some() { 2 } else { 1 };
+        let wait = timeout_ms.unwrap_or(-1);
+        // SAFETY: valid pollfd array referencing live Wayland fd (and optional wake pipe).
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, wait) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            drop(guard);
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(UiWindowError::WaylandDispatch(err.to_string()));
+            }
+            return Ok(!close_rx.is_some_and(|rx| rx.closed.load(Ordering::Acquire)));
+        }
+        if let Some(rx) = close_rx {
+            if rc > 0 && (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                let mut buf = [0u8; 32];
+                // SAFETY: draining non-blocking wake pipe.
+                while unsafe { libc::read(rx.wake_rx.as_raw_fd(), buf.as_mut_ptr().cast(), 32) } > 0
+                {
+                }
+                if rx.closed.load(Ordering::Acquire) {
+                    drop(guard);
+                    return Ok(false);
+                }
+                if rx.redraw.swap(false, Ordering::AcqRel) {
+                    state.needs_redraw = true;
+                }
+            }
+        }
+        // Bug #4: include POLLHUP | POLLERR so compositor disconnect exits cleanly instead of 100% CPU spin.
+        if rc > 0 && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            if let Err(err) = guard.read() {
+                let is_would_block = matches!(
+                    &err,
+                    wayland_client::backend::WaylandError::Io(io_err)
+                        if io_err.kind() == io::ErrorKind::WouldBlock
+                );
+                if !is_would_block {
+                    return Err(UiWindowError::WaylandDispatch(err.to_string()));
+                }
+            }
+        } else {
+            drop(guard);
         }
     }
-}
-
-pub(crate) fn alloc_window_shm(len: usize) -> Result<WindowShm, UiWindowError> {
-    let name = CString::new("copyr-ui-shm").expect("static");
-    // SAFETY: valid NUL-terminated C string passed to Linux `memfd_create`.
-    let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-    if raw_fd < 0 {
-        return Err(UiWindowError::ShmIo(io::Error::last_os_error()));
-    }
-    // SAFETY: `memfd_create` returned a freshly allocated owned fd.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    // SAFETY: valid owned fd resized to `len`.
-    if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
-        return Err(UiWindowError::ShmIo(io::Error::last_os_error()));
-    }
-    // SAFETY: mapping `len` bytes of the freshly resized memfd.
-    let mapped = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd.as_raw_fd(),
-            0,
-        )
-    };
-    if mapped == libc::MAP_FAILED {
-        return Err(UiWindowError::ShmIo(io::Error::last_os_error()));
-    }
-    let ptr = NonNull::new(mapped.cast::<u8>())
-        .ok_or_else(|| UiWindowError::ShmIo(io::Error::other("mmap returned null")))?;
-    Ok(WindowShm { fd, ptr, len })
+    queue
+        .dispatch_pending(state)
+        .map_err(|e| UiWindowError::WaylandDispatch(e.to_string()))?;
+    Ok(!close_rx.is_some_and(|rx| rx.closed.load(Ordering::Acquire)))
 }

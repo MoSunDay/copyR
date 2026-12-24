@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::shared_str::SharedStr;
+
 /// Default CopyQ-aligned maximum number of stored history items.
 pub const DEFAULT_MAX_ITEMS: usize = 200;
 
@@ -32,7 +34,7 @@ pub struct ImageMeta {
     pub width: u32,
     pub height: u32,
     pub byte_len: u64,
-    pub mime: String,
+    pub mime: SharedStr,
 }
 
 /// Metadata describing a recorded MP4 video clip stored on disk and indexed in history.
@@ -44,8 +46,8 @@ pub struct VideoMeta {
     pub frame_count: u32,
     pub fps: u32,
     pub byte_len: u64,
-    pub mime: String,
-    pub file_path: String,
+    pub mime: SharedStr,
+    pub file_path: SharedStr,
 }
 
 /// Payload descriptor for a clipboard item (text inline, image/video by content hash).
@@ -53,8 +55,8 @@ pub struct VideoMeta {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemContent {
     Text {
-        body: String,
-        preview: String,
+        body: SharedStr,
+        preview: SharedStr,
         char_count: usize,
         line_count: usize,
     },
@@ -70,7 +72,7 @@ pub enum ItemContent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardItem {
     pub id: u64,
-    pub content_hash: String,
+    pub content_hash: SharedStr,
     pub content: ItemContent,
     pub pinned: bool,
     pub source: ItemSource,
@@ -145,9 +147,45 @@ pub fn hash_image_png(png_bytes: &[u8]) -> String {
     hash_with_domain(b"copyr:image/png:v1:", png_bytes)
 }
 
+const VIDEO_MP4_HASH_DOMAIN: &[u8] = b"copyr:video/mp4:v1:";
+
 /// Compute a lowercase hex SHA-256 fingerprint for MP4 video bytes (domain-separated).
 pub fn hash_video_mp4(mp4_bytes: &[u8]) -> String {
-    hash_with_domain(b"copyr:video/mp4:v1:", mp4_bytes)
+    hash_with_domain(VIDEO_MP4_HASH_DOMAIN, mp4_bytes)
+}
+
+/// Compute a lowercase hex SHA-256 fingerprint for an MP4 stream using a 64 KiB stack buffer.
+pub fn hash_video_mp4_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
+    let mut hasher = new_video_mp4_hasher();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        update_video_mp4_hasher(&mut hasher, &buf[..n]);
+    }
+    Ok(finish_video_mp4_hasher(hasher))
+}
+
+/// Streaming domain-separated SHA-256 hasher for MP4 bytes (matches [`hash_video_mp4_reader`]).
+pub struct VideoMp4Hasher(Sha256);
+
+/// Create a streaming MP4 content hasher with the `copyr:video/mp4:v1:` domain prefix.
+pub fn new_video_mp4_hasher() -> VideoMp4Hasher {
+    let mut h = Sha256::new();
+    h.update(VIDEO_MP4_HASH_DOMAIN);
+    VideoMp4Hasher(h)
+}
+
+/// Feed a chunk of MP4 bytes into `hasher`.
+pub fn update_video_mp4_hasher(hasher: &mut VideoMp4Hasher, bytes: &[u8]) {
+    hasher.0.update(bytes);
+}
+
+/// Finalize `hasher` into a lowercase hex SHA-256 digest.
+pub fn finish_video_mp4_hasher(hasher: VideoMp4Hasher) -> String {
+    encode_hex_lower(&hasher.0.finalize())
 }
 
 /// Build a video [`ClipboardDraft`] directly from a content hash and [`VideoMeta`].
@@ -163,6 +201,26 @@ pub fn video_draft_from_mp4(
     }
 }
 
+/// Build an image [`ClipboardDraft`] from a precomputed hash and PNG metadata (zero re-hashing).
+pub fn image_draft_with_hash(
+    content_hash: impl Into<String>,
+    byte_len: u64,
+    width: u32,
+    height: u32,
+    source: ItemSource,
+) -> ClipboardDraft {
+    ClipboardDraft::Image {
+        content_hash: content_hash.into(),
+        meta: ImageMeta {
+            width,
+            height,
+            byte_len,
+            mime: SharedStr::from("image/png"),
+        },
+        source,
+    }
+}
+
 /// Build an image [`ClipboardDraft`] directly from raw PNG bytes and dimensions.
 pub fn image_draft_from_png(
     png_bytes: &[u8],
@@ -170,16 +228,13 @@ pub fn image_draft_from_png(
     height: u32,
     source: ItemSource,
 ) -> ClipboardDraft {
-    ClipboardDraft::Image {
-        content_hash: hash_image_png(png_bytes),
-        meta: ImageMeta {
-            width,
-            height,
-            byte_len: png_bytes.len() as u64,
-            mime: String::from("image/png"),
-        },
+    image_draft_with_hash(
+        hash_image_png(png_bytes),
+        png_bytes.len() as u64,
+        width,
+        height,
         source,
-    }
+    )
 }
 
 /// Build a text [`ClipboardDraft`] from UTF-8 text and source.

@@ -140,3 +140,26 @@ fn sync_wayfire_ini_file_writes_atomically_and_reports_no_change_on_repeat() {
 
     let _ = fs::remove_dir_all(ini_path.parent().expect("parent"));
 }
+
+#[test]
+fn wayfire_conflict_detector_normalizes_reordered_modifiers() {
+    let ini_path = temp_wayfire_ini("reordered-mods");
+    fs::write(
+        &ini_path,
+        "[command]\nbinding_other = <alt><ctrl> KEY_A # inline comment\ncommand_other = echo hi\n",
+    )
+    .expect("seed ini");
+
+    let table = default_global_shortcut_table();
+    let res = sync_wayfire_ini_file(&ini_path, &table, "/opt/my apps/copyr").expect("sync");
+    assert!(
+        !res.external_conflicts.is_empty(),
+        "expected adjacent <alt><ctrl> KEY_A # comment to conflict with copyR <ctrl> <alt> KEY_A"
+    );
+    let written = fs::read_to_string(&ini_path).expect("read written");
+    assert!(
+        written.contains("'/opt/my apps/copyr'"),
+        "expected bin path with spaces to be shell-quoted in wayfire.ini"
+    );
+    let _ = fs::remove_dir_all(ini_path.parent().expect("parent"));
+}

@@ -1,8 +1,10 @@
 //! Pure Wayland background clipboard monitor and ownership-takeover runtime.
 
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use wayland_client::{Connection, EventQueue, QueueHandle};
 
@@ -24,12 +26,25 @@ enum WorkerCommand {
     Shutdown,
 }
 
+const CLIPBOARD_CMD_TIMEOUT_MS: u64 = 3_000;
+
+/// Cloneable lightweight client handle for sending commands to the clipboard worker lock-free.
+#[derive(Clone)]
+pub struct ClipboardClient {
+    cmd_tx: Sender<WorkerCommand>,
+    wake_tx: Arc<OwnedFd>,
+}
+
 /// Handle to a running pure Wayland clipboard monitor/owner background worker.
 pub struct ClipboardHandle {
     protocol: DataControlProtocol,
-    cmd_tx: Sender<WorkerCommand>,
-    wake_tx: OwnedFd,
+    client: ClipboardClient,
     join: Option<JoinHandle<()>>,
+}
+
+/// Clone a lightweight [`ClipboardClient`] that can be used outside daemon state locks.
+pub fn clipboard_client(handle: &ClipboardHandle) -> ClipboardClient {
+    handle.client.clone()
 }
 
 /// Return the Wayland protocol negotiated by a running clipboard handle.
@@ -58,10 +73,54 @@ pub fn spawn_wayland_clipboard(
 
     Ok(ClipboardHandle {
         protocol,
-        cmd_tx,
-        wake_tx,
+        client: ClipboardClient {
+            cmd_tx,
+            wake_tx: Arc::new(wake_tx),
+        },
         join: Some(join),
     })
+}
+
+/// Write a payload using a cloneable [`ClipboardClient`] with bounded worker reply timeout.
+pub fn set_clipboard_payload_via(
+    client: &ClipboardClient,
+    payload: ClipboardPayload,
+) -> Result<(), ClipboardError> {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    client
+        .cmd_tx
+        .send(WorkerCommand::SetContent {
+            payload,
+            reply: reply_tx,
+        })
+        .map_err(|_| ClipboardError::Disconnected)?;
+    signal_wake_fd(client.wake_tx.as_raw_fd());
+    match reply_rx.recv_timeout(Duration::from_millis(CLIPBOARD_CMD_TIMEOUT_MS)) {
+        Ok(res) => res,
+        Err(RecvTimeoutError::Timeout) => {
+            Err(ClipboardError::ReadTimeout(CLIPBOARD_CMD_TIMEOUT_MS))
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(ClipboardError::Disconnected),
+    }
+}
+
+/// Query the latest cached/owned clipboard payload using a cloneable [`ClipboardClient`].
+pub fn read_current_payload_via(
+    client: &ClipboardClient,
+) -> Result<Option<ClipboardPayload>, ClipboardError> {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    client
+        .cmd_tx
+        .send(WorkerCommand::ReadCurrent { reply: reply_tx })
+        .map_err(|_| ClipboardError::Disconnected)?;
+    signal_wake_fd(client.wake_tx.as_raw_fd());
+    match reply_rx.recv_timeout(Duration::from_millis(CLIPBOARD_CMD_TIMEOUT_MS)) {
+        Ok(payload) => Ok(payload),
+        Err(RecvTimeoutError::Timeout) => {
+            Err(ClipboardError::ReadTimeout(CLIPBOARD_CMD_TIMEOUT_MS))
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(ClipboardError::Disconnected),
+    }
 }
 
 /// Write a text or PNG image payload to the Wayland clipboard and take ownership.
@@ -69,35 +128,20 @@ pub fn set_clipboard_payload(
     handle: &ClipboardHandle,
     payload: ClipboardPayload,
 ) -> Result<(), ClipboardError> {
-    let (reply_tx, reply_rx) = mpsc::channel();
-    handle
-        .cmd_tx
-        .send(WorkerCommand::SetContent {
-            payload,
-            reply: reply_tx,
-        })
-        .map_err(|_| ClipboardError::Disconnected)?;
-    signal_wake_fd(handle.wake_tx.as_raw_fd());
-    reply_rx.recv().map_err(|_| ClipboardError::Disconnected)?
+    set_clipboard_payload_via(&handle.client, payload)
 }
 
 /// Query the latest cached/owned clipboard payload snapshot (`Ctrl+Shift+C`).
 pub fn read_current_payload(
     handle: &ClipboardHandle,
 ) -> Result<Option<ClipboardPayload>, ClipboardError> {
-    let (reply_tx, reply_rx) = mpsc::channel();
-    handle
-        .cmd_tx
-        .send(WorkerCommand::ReadCurrent { reply: reply_tx })
-        .map_err(|_| ClipboardError::Disconnected)?;
-    signal_wake_fd(handle.wake_tx.as_raw_fd());
-    reply_rx.recv().map_err(|_| ClipboardError::Disconnected)
+    read_current_payload_via(&handle.client)
 }
 
 /// Gracefully stop the Wayland clipboard background worker and join its thread.
 pub fn shutdown_clipboard(mut handle: ClipboardHandle) {
-    let _ = handle.cmd_tx.send(WorkerCommand::Shutdown);
-    signal_wake_fd(handle.wake_tx.as_raw_fd());
+    let _ = handle.client.cmd_tx.send(WorkerCommand::Shutdown);
+    signal_wake_fd(handle.client.wake_tx.as_raw_fd());
     if let Some(join) = handle.join.take() {
         let _ = join.join();
     }
@@ -162,8 +206,15 @@ fn run_worker_thread(
                     }
                     if wl_ready {
                         if let Err(err) = guard.read() {
-                            let _ = event_tx.send(ClipboardEvent::Error(err.to_string()));
-                            break;
+                            let is_would_block = matches!(
+                                &err,
+                                wayland_client::backend::WaylandError::Io(io_err)
+                                    if io_err.kind() == std::io::ErrorKind::WouldBlock
+                            );
+                            if !is_would_block {
+                                let _ = event_tx.send(ClipboardEvent::Error(err.to_string()));
+                                break;
+                            }
                         }
                     } else {
                         drop(guard);

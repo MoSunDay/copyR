@@ -107,12 +107,32 @@ pub fn make_text_payload(text: String) -> ClipboardPayload {
 /// Construct a [`ClipboardPayload::ImagePng`] from validated PNG bytes and dimensions.
 pub fn make_image_payload(png_bytes: Vec<u8>, width: u32, height: u32) -> ClipboardPayload {
     let content_hash = hash_image_png(&png_bytes);
+    make_image_payload_with_hash(png_bytes, width, height, content_hash)
+}
+
+/// Construct a [`ClipboardPayload::ImagePng`] reusing a precomputed `content_hash`.
+pub fn make_image_payload_with_hash(
+    png_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    content_hash: String,
+) -> ClipboardPayload {
     ClipboardPayload::ImagePng {
         png_bytes,
         width,
         height,
         content_hash,
     }
+}
+
+/// Validate PNG signature + IHDR chunk CRC and extract `(width, height)` without decoding `IDAT`.
+pub fn parse_png_ihdr(bytes: &[u8]) -> Option<(u32, u32)> {
+    let reader = png::Decoder::new(Cursor::new(bytes)).read_info().ok()?;
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 {
+        return None;
+    }
+    Some((info.width, info.height))
 }
 
 /// Construct a [`ClipboardPayload::FileUri`] for copying a local media file (e.g. `.mp4`).
@@ -193,9 +213,6 @@ pub fn select_candidate_mimes(offered_mimes: &[String]) -> Vec<MimeChoice> {
             });
         }
     }
-    if !out.is_empty() {
-        return out;
-    }
     for candidate in TEXT_PRIORITY {
         if offered_mimes.iter().any(|m| m == candidate) {
             out.push(MimeChoice::Text {
@@ -233,6 +250,15 @@ pub fn normalize_image_to_png(
         message: String::from("unsupported image MIME"),
     })?;
 
+    if format == ImageFormat::Png {
+        let (width, height) =
+            parse_png_ihdr(raw_bytes).ok_or_else(|| ClipboardError::ImageDecode {
+                mime: mime.to_string(),
+                message: String::from("invalid PNG signature or IHDR header"),
+            })?;
+        return Ok(make_image_payload(raw_bytes.to_vec(), width, height));
+    }
+
     let decoded = image::load_from_memory_with_format(raw_bytes, format).map_err(|err| {
         ClipboardError::ImageDecode {
             mime: mime.to_string(),
@@ -247,22 +273,17 @@ pub fn normalize_image_to_png(
         });
     }
 
-    let png_bytes = if format == ImageFormat::Png {
-        raw_bytes.to_vec()
-    } else {
-        let mut buf = Cursor::new(Vec::new());
-        decoded
-            .write_to(&mut buf, ImageFormat::Png)
-            .map_err(|err| ClipboardError::ImageDecode {
-                mime: mime.to_string(),
-                message: err.to_string(),
-            })?;
-        let out = buf.into_inner();
-        if out.len() > max_bytes {
-            return Err(ClipboardError::PayloadTooLarge(max_bytes));
-        }
-        out
-    };
+    let mut buf = Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut buf, ImageFormat::Png)
+        .map_err(|err| ClipboardError::ImageDecode {
+            mime: mime.to_string(),
+            message: err.to_string(),
+        })?;
+    let png_bytes = buf.into_inner();
+    if png_bytes.len() > max_bytes {
+        return Err(ClipboardError::PayloadTooLarge(max_bytes));
+    }
 
     Ok(make_image_payload(png_bytes, width, height))
 }

@@ -260,6 +260,7 @@ dependencies = [
 name = "copyr-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "copyr-clipboard",
  "copyr-config",
@@ -270,6 +271,8 @@ dependencies = [
  "copyr-store",
  "copyr-ui",
  "copyr-video",
+ "image",
+ "libc",
  "tiny-skia",
 ]
 
@@ -280,6 +283,7 @@ dependencies = [
  "copyr-core",
  "image",
  "libc",
+ "png",
  "thiserror",
  "wayland-client",
  "wayland-protocols",
@@ -343,6 +347,7 @@ version = "0.1.0"
 dependencies = [
  "copyr-core",
  "image",
+ "png",
  "rusqlite",
  "thiserror",
 ]

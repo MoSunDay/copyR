@@ -2,12 +2,15 @@
 
 pub mod daemon;
 pub mod daemon_helpers;
+pub mod daemon_ops;
 pub mod daemon_state;
 pub mod migrate;
 pub mod popup_host;
 pub mod screenshot_flow;
 #[cfg(test)]
 mod soak_tests;
+pub mod thumb_lru;
+mod ui_commands;
 pub mod ui_host;
 pub mod video_commit;
 pub mod video_flow;
@@ -65,8 +68,10 @@ fn dispatch_cli_request(request: IpcRequest, autostart: bool) -> Result<()> {
             spawn_detached_daemon()?;
             for _ in 0..30 {
                 thread::sleep(Duration::from_millis(50));
-                if let Ok(resp) = send_ipc_request(&ipc_paths.socket_path, &request, timeout) {
-                    return print_ipc_response(resp);
+                match send_ipc_request(&ipc_paths.socket_path, &request, timeout) {
+                    Ok(resp) => return print_ipc_response(resp),
+                    Err(IpcError::NotRunning(_)) => continue,
+                    Err(other) => return Err(other.into()),
                 }
             }
             anyhow::bail!("copyR daemon did not become ready after --autostart");

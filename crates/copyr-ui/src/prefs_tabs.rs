@@ -232,7 +232,7 @@ pub(crate) fn draw_history_screenshot_tab(
         );
     }
 
-    if y + 40.0 <= area.y + area.h {
+    if y + 6.0 >= area.y && y + 46.0 <= area.y + area.h {
         let row = UiRect {
             x: area.x,
             y: y + 6.0,

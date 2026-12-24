@@ -112,9 +112,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WinState {
                 value,
                 ..
             } => {
-                state
-                    .pending_events
-                    .push(WindowInputEvent::ScrollVertical((value as f32) * 2.5));
+                state.pending_events.push(WindowInputEvent::ScrollVertical {
+                    delta: (value as f32) * 2.5,
+                    x: state.pointer_x,
+                    y: state.pointer_y,
+                });
             }
             _ => {}
         }
@@ -171,19 +173,54 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WinState {
                     let sym = xkb_state.key_get_one_sym(keycode);
                     let utf8 = xkb_state.key_get_utf8(keycode);
                     let typed_char = utf8.chars().next().filter(|c| !c.is_control());
-                    if let Some(code) = key_from_xkb_keysym(sym.raw()) {
+                    let mods = current_modifiers(state);
+                    // Bug #15: when Shift is held with Ctrl/Alt/Super, use unshifted level-0
+                    // keysym so `Ctrl+Shift+1` resolves to `Char('1')` instead of `'!'`.
+                    let resolved_sym = if mods.shift && (mods.ctrl || mods.alt || mods.super_key) {
+                        let layout = xkb_state.key_get_layout(keycode);
+                        xkb_state
+                            .get_keymap()
+                            .key_get_syms_by_level(keycode, layout, 0)
+                            .first()
+                            .copied()
+                            .unwrap_or(sym)
+                    } else {
+                        sym
+                    };
+                    if let Some(code) = key_from_xkb_keysym(resolved_sym.raw())
+                        .or_else(|| key_from_xkb_keysym(sym.raw()))
+                    {
                         let shortcut = Shortcut {
-                            modifiers: current_modifiers(state),
+                            modifiers: mods,
                             key: code,
                         };
                         state.pending_events.push(WindowInputEvent::KeyPress {
                             shortcut,
                             typed_char,
                         });
+                    } else if !utf8.is_empty()
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !mods.super_key
+                        && utf8.chars().any(|c| !c.is_control())
+                    {
+                        // Support non-ASCII XKB keyboard layouts (umlauts, accents, Cyrillic, etc.).
+                        state
+                            .pending_events
+                            .push(WindowInputEvent::TextInputCommit(utf8));
                     }
                 }
             }
+            wl_keyboard::Event::Enter { .. } => {
+                state.pending_events.push(WindowInputEvent::Focused);
+            }
             wl_keyboard::Event::Leave { .. } => {
+                // Bug #9: clear stale depressed/latched modifiers on focus leave (keep locked mods/group).
+                if let Some(xkb_st) = state.xkb_state.as_mut() {
+                    let locked = xkb_st.serialize_mods(xkb::STATE_MODS_LOCKED);
+                    let grp = xkb_st.serialize_layout(xkb::STATE_LAYOUT_LOCKED);
+                    xkb_st.update_mask(0, 0, locked, 0, 0, grp);
+                }
                 state.pending_events.push(WindowInputEvent::Unfocused);
             }
             _ => {}
@@ -227,6 +264,25 @@ impl Dispatch<ZwpTextInputV3, ()> for WinState {
     }
 }
 
+impl Dispatch<wl_buffer::WlBuffer, (u64, usize)> for WinState {
+    fn event(
+        state: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        data: &(u64, usize),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            if data.0 == state.ring_generation {
+                if let Some(slot) = state.slot_busy.get_mut(data.1) {
+                    *slot = false;
+                }
+            }
+        }
+    }
+}
+
 macro_rules! noop_win_dispatch {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -250,7 +306,6 @@ noop_win_dispatch!(
     wl_surface::WlSurface,
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
-    wl_buffer::WlBuffer,
     WpViewporter,
     WpViewport,
     WpFractionalScaleManagerV1,

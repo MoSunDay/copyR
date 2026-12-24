@@ -6,6 +6,7 @@ pub mod dispatch;
 pub mod global;
 pub mod key;
 pub mod wayfire;
+mod wayfire_tokens;
 
 #[cfg(test)]
 mod global_tests;

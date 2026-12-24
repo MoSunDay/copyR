@@ -1,15 +1,19 @@
 //! Subprocess command builders (FFmpeg / GStreamer), plugin probing, and atomic MP4 commit helpers.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 
 use crate::model::{EncoderBackendKind, VideoError};
+use crate::stream_damage::{ffmpeg_pixel_format, gstreamer_pixel_format, RawPixelLayout};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static HAS_FFMPEG_X264: OnceLock<bool> = OnceLock::new();
+static HAS_GST_X264: OnceLock<bool> = OnceLock::new();
 
 /// Active child-process pipes for FFmpeg or GStreamer encoders.
 pub(crate) struct SubprocessPipe {
@@ -18,42 +22,48 @@ pub(crate) struct SubprocessPipe {
     pub stderr_join: Option<JoinHandle<String>>,
 }
 
-/// Return true if `ffmpeg` is installed with `libx264` support.
+/// Return true if `ffmpeg` is installed with `libx264` support (process-wide cached).
 pub fn has_ffmpeg_libx264() -> bool {
-    Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("libx264"))
+    *HAS_FFMPEG_X264.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).contains("libx264")
+            })
+    })
 }
 
-/// Return true if `gst-launch-1.0` and all required H.264/MP4 plugins are installed.
+/// Return true if `gst-launch-1.0` and all required H.264/MP4 plugins are installed (cached).
 pub fn has_gstreamer_x264_mp4() -> bool {
-    let required = [
-        "fdsrc",
-        "rawvideoparse",
-        "videoconvert",
-        "x264enc",
-        "mp4mux",
-    ];
-    Command::new("gst-launch-1.0")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-        && required.iter().all(|plugin| {
-            Command::new("gst-inspect-1.0")
-                .arg(plugin)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        })
+    *HAS_GST_X264.get_or_init(|| {
+        let required = [
+            "fdsrc",
+            "rawvideoparse",
+            "videoconvert",
+            "x264enc",
+            "mp4mux",
+        ];
+        Command::new("gst-launch-1.0")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            && required.iter().all(|plugin| {
+                Command::new("gst-inspect-1.0")
+                    .arg(plugin)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+    })
 }
 
 pub(crate) fn spawn_ffmpeg_pipe(
@@ -62,6 +72,7 @@ pub(crate) fn spawn_ffmpeg_pipe(
     height: u32,
     fps: u32,
     crf: u32,
+    layout: RawPixelLayout,
 ) -> Result<SubprocessPipe, VideoError> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -71,7 +82,7 @@ pub(crate) fn spawn_ffmpeg_pipe(
         "-f",
         "rawvideo",
         "-pixel_format",
-        "rgba",
+        ffmpeg_pixel_format(layout),
         "-video_size",
         &format!("{width}x{height}"),
         "-framerate",
@@ -106,7 +117,9 @@ pub(crate) fn spawn_gstreamer_pipe(
     height: u32,
     fps: u32,
     crf: u32,
+    layout: RawPixelLayout,
 ) -> Result<SubprocessPipe, VideoError> {
+    let fmt_arg = format!("format={}", gstreamer_pixel_format(layout));
     let mut cmd = Command::new("gst-launch-1.0");
     cmd.args([
         "-q",
@@ -114,7 +127,7 @@ pub(crate) fn spawn_gstreamer_pipe(
         "fd=0",
         "!",
         "rawvideoparse",
-        "format=rgba",
+        &fmt_arg,
         &format!("width={width}"),
         &format!("height={height}"),
         &format!("framerate={fps}/1"),
@@ -164,13 +177,6 @@ pub(crate) fn build_temp_paths(
         None
     };
     (tmp_path, faststart_tmp)
-}
-
-pub(crate) fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<(), VideoError> {
-    let mut f = File::create(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
 }
 
 pub(crate) fn atomic_commit_file(src_tmp: &Path, dest: &Path) -> Result<(), VideoError> {

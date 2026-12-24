@@ -5,15 +5,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use copyr_clipboard::{
-    ingest_screenshot_png, make_image_payload, set_clipboard_payload, ClipboardHandle,
-    IngestAction, PipelineConfig, PipelineState,
+    arm_self_suppression, ingest_screenshot_png_with_hash, make_image_payload_with_hash,
+    set_clipboard_payload, ClipboardHandle, IngestAction, PipelineConfig, PipelineState,
 };
 use copyr_config::ScreenshotConfig;
 use copyr_core::{HistoryPolicy, HistoryState};
 use copyr_screenshot::{
     capture_screenshot, default_overlay_options, EncodedScreenshot, OverlayOptions, ScreenshotMode,
 };
-use copyr_store::{save_history_and_gc, store_image_blob, StorePaths};
+use copyr_store::{
+    save_history_and_gc, store_image_blob, store_image_blob_with_thumb, sync_history_incremental,
+    HistoryDb, StorePaths,
+};
 
 /// Result of committing an encoded screenshot into history and/or the Wayland clipboard.
 #[derive(Clone, Debug)]
@@ -44,11 +47,12 @@ pub fn now_epoch_ms() -> u64 {
 }
 
 /// Atomically persist an encoded screenshot into copyR history (`blobs/` + `thumbs/` + SQLite)
-/// and publish it to the Wayland clipboard with anti-loop self-suppression.
+/// using incremental WAL persistence when `db` is provided and zero redundant SHA-256 hashing.
 #[allow(clippy::too_many_arguments)]
-pub fn commit_encoded_screenshot(
+pub fn commit_encoded_screenshot_with_db(
     encoded: EncodedScreenshot,
     store_paths: &StorePaths,
+    db: Option<&mut HistoryDb>,
     history: &HistoryState,
     pipeline: &PipelineState,
     history_policy: &HistoryPolicy,
@@ -61,12 +65,14 @@ pub fn commit_encoded_screenshot(
     let height = encoded.height;
     let byte_len = encoded.png_bytes.len();
     let content_hash = encoded.content_hash.clone();
+    let prebuilt_thumb = encoded.thumb_png;
 
     let (next_history, next_pipeline, item_id) = if screenshot_cfg.record_to_history {
-        let outcome = ingest_screenshot_png(
+        let outcome = ingest_screenshot_png_with_hash(
             pipeline,
             history,
             encoded.png_bytes.clone(),
+            content_hash.clone(),
             width,
             height,
             history_policy,
@@ -80,28 +86,55 @@ pub fn commit_encoded_screenshot(
                 png_bytes,
                 ..
             } => {
-                store_image_blob(store_paths, hash, png_bytes)?;
-                save_history_and_gc(store_paths, &outcome.history)?;
+                if let Some(thumb) = prebuilt_thumb.as_deref() {
+                    store_image_blob_with_thumb(
+                        store_paths,
+                        hash,
+                        png_bytes,
+                        thumb,
+                        width,
+                        height,
+                    )?;
+                } else {
+                    store_image_blob(store_paths, hash, png_bytes)?;
+                }
+                persist_screenshot_history(store_paths, db, history, &outcome.history)?;
                 Some(*id)
             }
-            IngestAction::Promoted { id } => {
-                save_history_and_gc(store_paths, &outcome.history)?;
-                Some(*id)
-            }
-            IngestAction::StoreText { id, .. } | IngestAction::StoreVideo { id, .. } => {
-                save_history_and_gc(store_paths, &outcome.history)?;
+            IngestAction::Promoted { id }
+            | IngestAction::StoreText { id, .. }
+            | IngestAction::StoreVideo { id, .. } => {
+                persist_screenshot_history(store_paths, db, history, &outcome.history)?;
                 Some(*id)
             }
             IngestAction::NoOp(_) => None,
         };
         (outcome.history, outcome.pipeline, id)
     } else {
-        (history.clone(), pipeline.clone(), None)
+        let next_pipe = if screenshot_cfg.copy_to_clipboard {
+            arm_self_suppression(
+                pipeline,
+                content_hash.clone(),
+                now_ms,
+                pipeline_cfg.self_suppress_ms,
+            )
+        } else {
+            pipeline.clone()
+        };
+        (history.clone(), next_pipe, None)
     };
 
     if screenshot_cfg.copy_to_clipboard {
         if let Some(handle) = clip_handle {
-            set_clipboard_payload(handle, make_image_payload(encoded.png_bytes, width, height))?;
+            set_clipboard_payload(
+                handle,
+                make_image_payload_with_hash(
+                    encoded.png_bytes,
+                    width,
+                    height,
+                    content_hash.clone(),
+                ),
+            )?;
         }
     }
 
@@ -118,6 +151,47 @@ pub fn commit_encoded_screenshot(
         history: next_history,
         pipeline: next_pipeline,
     })
+}
+
+/// Convenience wrapper persisting an encoded screenshot via a fresh SQLite connection.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_encoded_screenshot(
+    encoded: EncodedScreenshot,
+    store_paths: &StorePaths,
+    history: &HistoryState,
+    pipeline: &PipelineState,
+    history_policy: &HistoryPolicy,
+    pipeline_cfg: &PipelineConfig,
+    clip_handle: Option<&ClipboardHandle>,
+    screenshot_cfg: &ScreenshotConfig,
+    now_ms: u64,
+) -> Result<ScreenshotCommitResult> {
+    commit_encoded_screenshot_with_db(
+        encoded,
+        store_paths,
+        None,
+        history,
+        pipeline,
+        history_policy,
+        pipeline_cfg,
+        clip_handle,
+        screenshot_cfg,
+        now_ms,
+    )
+}
+
+fn persist_screenshot_history(
+    store_paths: &StorePaths,
+    db: Option<&mut HistoryDb>,
+    prev: &HistoryState,
+    next: &HistoryState,
+) -> Result<()> {
+    if let Some(conn) = db {
+        sync_history_incremental(conn, store_paths, prev, next)?;
+    } else {
+        save_history_and_gc(store_paths, next)?;
+    }
+    Ok(())
 }
 
 /// Capture (region or full-screen) and commit atomically in one call.
@@ -180,8 +254,8 @@ mod tests {
 
     use copyr_clipboard::{
         default_monitor_options, default_pipeline_config, ingest_clipboard_event, init_pipeline,
-        read_current_payload, shutdown_clipboard, spawn_wayland_clipboard, ClipboardEvent,
-        SkipReason,
+        make_image_payload, read_current_payload, shutdown_clipboard, spawn_wayland_clipboard,
+        ClipboardEvent, SkipReason,
     };
     use copyr_config::default_screenshot_config;
     use copyr_core::{default_history_policy, empty_history, ItemContent, ItemSource};
@@ -218,6 +292,7 @@ mod tests {
         let encoded = EncodedScreenshot {
             content_hash: copyr_core::hash_image_png(&png),
             png_bytes: png.clone(),
+            thumb_png: Some(png.clone()),
             width: 64,
             height: 48,
             output_name: String::from("eDP-1"),

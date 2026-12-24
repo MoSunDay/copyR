@@ -8,6 +8,8 @@ use crate::model::format_duration_mmss;
 pub const HUD_LOGICAL_WIDTH: u32 = 286;
 /// Logical height of the floating recording HUD pill.
 pub const HUD_LOGICAL_HEIGHT: u32 = 40;
+/// Logical edge margin applied via `zwlr_layer_surface_v1.set_margin`.
+pub const HUD_LOGICAL_MARGIN: u32 = 12;
 /// Internal pixel raster scale (paired with `wp_viewporter` for crisp HiDPI rendering).
 pub const HUD_BUFFER_SCALE: u32 = 2;
 
@@ -36,6 +38,28 @@ pub fn hit_test_hud(logical_x: f64, logical_y: f64) -> Option<HudHitAction> {
 
 /// Render the floating recording HUD pill into an `RGBA8` buffer (`width`, `height`, `rgba`).
 pub fn render_hud_rgba(elapsed_ms: u64, rec_w: u32, rec_h: u32, scale: u32) -> (u32, u32, Vec<u8>) {
+    let pulse_on = (elapsed_ms / 500).is_multiple_of(2);
+    let timer = format_duration_mmss(elapsed_ms);
+    render_hud_rgba_parts(pulse_on, Some(&timer), rec_w, rec_h, scale)
+}
+
+/// Render static HUD chrome + pulsing dot (without timer digits) for [`crate::hud_template`].
+pub(crate) fn render_hud_base_rgba(
+    pulse_on: bool,
+    rec_w: u32,
+    rec_h: u32,
+    scale: u32,
+) -> (u32, u32, Vec<u8>) {
+    render_hud_rgba_parts(pulse_on, None, rec_w, rec_h, scale)
+}
+
+fn render_hud_rgba_parts(
+    pulse_on: bool,
+    timer: Option<&str>,
+    rec_w: u32,
+    rec_h: u32,
+    scale: u32,
+) -> (u32, u32, Vec<u8>) {
     let s = scale.clamp(1, 3);
     let pw = HUD_LOGICAL_WIDTH * s;
     let ph = HUD_LOGICAL_HEIGHT * s;
@@ -67,7 +91,6 @@ pub fn render_hud_rgba(elapsed_ms: u64, rec_w: u32, rec_h: u32, scale: u32) -> (
     );
 
     // Pulsing red recording indicator dot
-    let pulse_on = (elapsed_ms / 500).is_multiple_of(2);
     let dot_color = if pulse_on {
         Color::from_rgba8(239, 68, 68, 255)
     } else {
@@ -76,8 +99,9 @@ pub fn render_hud_rgba(elapsed_ms: u64, rec_w: u32, rec_h: u32, scale: u32) -> (
     fill_round_rect(&mut pixmap, 12.0, 14.0, 12.0, 12.0, 6.0, dot_color, sf);
 
     // Timer text "MM:SS" + compact dims "WxH"
-    let timer = format_duration_mmss(elapsed_ms);
-    draw_bitmap_label(&mut pixmap, &timer, 30.0, 13.0, 2, [248, 250, 252, 255], s);
+    if let Some(t) = timer {
+        draw_bitmap_label(&mut pixmap, t, 30.0, 13.0, 2, [248, 250, 252, 255], s);
+    }
     let dims = format!("{rec_w}x{rec_h}");
     draw_bitmap_label(&mut pixmap, &dims, 96.0, 16.0, 1, [156, 163, 175, 255], s);
 
@@ -256,7 +280,7 @@ fn draw_bitmap_label(
     }
 }
 
-fn glyph_5x7(ch: u8) -> [u8; 7] {
+pub(crate) fn glyph_5x7(ch: u8) -> [u8; 7] {
     match ch {
         b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],

@@ -243,6 +243,81 @@ fn renders_200_mixed_text_and_screenshot_items_with_thumbs_at_1_5x_hidpi() {
             ..
         }
     )));
+
+    // Scrolled list cards must never hijack top bar search/toolbar hit-testing (P1 #13).
+    let mut scrolled = state;
+    scrolled.scroll_y = 24.0;
+    let scrolled_hits = render_main_window(&mut pixmap, w, h_px, scale, &scrolled, &h, &thumbs);
+    assert_eq!(
+        hit_test(&scrolled_hits, 40.0, 22.0),
+        Some(MainEvent::FocusSearch(true))
+    );
+    assert_eq!(
+        hit_test(&scrolled_hits, w - 30.0, 22.0),
+        Some(MainEvent::ToolbarPreferences)
+    );
+}
+
+#[test]
+fn stale_multi_select_is_cleared_on_filter_and_delete_to_prevent_hidden_deletion() {
+    use copyr_hotkeys::{KeyCode, Modifiers, Shortcut};
+
+    let policy = default_history_policy();
+    let table = default_app_shortcut_table();
+    let mut h = empty_history();
+    h = push_item(
+        &h,
+        text_draft("alpha-secret", ItemSource::Clipboard),
+        &policy,
+        1,
+    )
+    .state;
+    h = push_item(
+        &h,
+        text_draft("beta-visible", ItemSource::Clipboard),
+        &policy,
+        2,
+    )
+    .state;
+    let beta_id = h.items[0].id;
+    let alpha_id = h.items[1].id;
+
+    // Click alpha (index 1), then filter to "beta" so alpha is hidden.
+    let s0 = init_main_view_state(&default_config());
+    let (s1, _) = reduce_main_event(
+        &s0,
+        &h,
+        MainEvent::ClickRow {
+            filtered_idx: 1,
+            ctrl_held: false,
+            shift_held: false,
+            double_click: false,
+        },
+        &table,
+    );
+    assert_eq!(s1.multi_selected_ids, vec![alpha_id]);
+
+    let (mut s2, _) =
+        reduce_main_event(&s1, &h, MainEvent::ImeCommit(String::from("beta")), &table);
+    assert!(s2.multi_selected_ids.is_empty());
+
+    // Even if a stale hidden ID remained in multi_selected_ids, Del in list mode targets only visible beta.
+    s2.filter_focused = false;
+    s2.multi_selected_ids = vec![alpha_id];
+    let (s3, cmd) = reduce_main_event(
+        &s2,
+        &h,
+        MainEvent::KeyPressed {
+            shortcut: Shortcut {
+                modifiers: Modifiers::default(),
+                key: KeyCode::Del,
+            },
+            typed_char: None,
+        },
+        &table,
+    );
+    assert_eq!(cmd, Some(MainCommand::DeleteItems(vec![beta_id])));
+    assert!(s3.multi_selected_ids.is_empty());
 }
 
 #[test]

@@ -336,3 +336,40 @@ fn file_uri_payload_encodes_utf8_spaces_and_serves_uri_gnome_and_plain_mimes() {
         b"copyr"
     );
 }
+
+#[test]
+fn png_ihdr_fast_path_text_fallback_and_blocking_pipe_timeout_work() {
+    let png = sample_png(96, 64);
+    assert_eq!(parse_png_ihdr(&png), Some((96, 64)));
+    assert_eq!(parse_png_ihdr(b"not-a-png"), None);
+    let norm = normalize_image_to_png("image/png", &png, DEFAULT_MAX_PAYLOAD_BYTES).expect("norm");
+    assert!(matches!(
+        norm,
+        ClipboardPayload::ImagePng {
+            width: 96,
+            height: 64,
+            ..
+        }
+    ));
+
+    // Image + text offer keeps images first and retains text as fallback.
+    let mixed = vec![
+        String::from("image/png"),
+        String::from("text/plain;charset=utf-8"),
+    ];
+    let chain = select_candidate_mimes(&mixed);
+    assert_eq!(chain.len(), 2);
+    assert!(matches!(chain[0], MimeChoice::Image { .. }));
+    assert!(matches!(chain[1], MimeChoice::Text { .. }));
+
+    // Blocking pipe with unread peer must enforce O_NONBLOCK and time out cleanly.
+    let (_read_fd, write_fd) = crate::pipe::create_cloexec_pipe().expect("pipe");
+    let big = vec![0x5Au8; 512 * 1024];
+    let t0 = std::time::Instant::now();
+    let res = crate::pipe::write_all_nonblocking_fd(write_fd, &big, Duration::from_millis(40));
+    assert!(
+        res.is_err(),
+        "expected timeout error on stalled blocking peer"
+    );
+    assert!(t0.elapsed() < Duration::from_millis(500));
+}

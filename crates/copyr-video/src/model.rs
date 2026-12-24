@@ -7,14 +7,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use copyr_screenshot::{OutputInfo, OverlayOptions, PixelRect, ScreenshotError};
 use thiserror::Error;
 
+use crate::hud_render::{HUD_LOGICAL_HEIGHT, HUD_LOGICAL_MARGIN, HUD_LOGICAL_WIDTH};
+
 /// Minimum aligned recording dimension (H.264 / YUV420p friendly).
 pub const MIN_VIDEO_DIM_PX: u32 = 16;
+/// Extra logical pixel padding around the HUD when testing overlap with the capture region.
+const HUD_AVOIDANCE_PADDING_LOGICAL: u32 = 8;
 
-/// Output-logical region rectangle (compatible with `slurp` / `grim -g "X,Y WxH"`).
+/// Output-logical region rectangle (compatible with `slurp` / `grim -g "X,Y WxH"`, supports negative multi-monitor coords).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LogicalRegion {
-    pub x: u32,
-    pub y: u32,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
 }
@@ -228,19 +232,47 @@ pub fn default_video_output_path(dir: &Path) -> PathBuf {
     dir.join(format!("copyr-video-{stamp}-{}.mp4", std::process::id()))
 }
 
-/// Choose a HUD anchor corner that avoids overlapping `region` whenever possible.
-pub fn choose_hud_anchor(region: PixelRect, frame_w: u32, frame_h: u32) -> HudAnchor {
-    let hud_w = (frame_w / 5).clamp(220, 420);
-    let hud_h = (frame_h / 14).clamp(48, 96);
+/// Physical pixel footprint `(width, height)` reserved at a corner for the floating HUD.
+pub fn hud_corner_footprint_px(scale_x: f64, scale_y: f64) -> (u32, u32) {
+    let sx = if scale_x.is_finite() && scale_x > 0.0 {
+        scale_x
+    } else {
+        1.0
+    };
+    let sy = if scale_y.is_finite() && scale_y > 0.0 {
+        scale_y
+    } else {
+        1.0
+    };
+    let logical_w =
+        f64::from(HUD_LOGICAL_WIDTH + HUD_LOGICAL_MARGIN + HUD_AVOIDANCE_PADDING_LOGICAL);
+    let logical_h =
+        f64::from(HUD_LOGICAL_HEIGHT + HUD_LOGICAL_MARGIN + HUD_AVOIDANCE_PADDING_LOGICAL);
+    (
+        (logical_w * sx).ceil() as u32,
+        (logical_h * sy).ceil() as u32,
+    )
+}
+
+/// Choose a HUD anchor corner strictly outside `region`, or `None` if every corner overlaps.
+///
+/// Never falls back to an overlapping corner so the floating HUD is never captured into the video.
+pub fn choose_hud_anchor(
+    region: PixelRect,
+    frame_w: u32,
+    frame_h: u32,
+    scale_x: f64,
+    scale_y: f64,
+) -> Option<HudAnchor> {
+    let (hud_w, hud_h) = hud_corner_footprint_px(scale_x, scale_y);
+    if frame_w < hud_w || frame_h < hud_h {
+        return None;
+    }
     let candidates = [
-        (HudAnchor::TopRight, frame_w.saturating_sub(hud_w), 0),
-        (
-            HudAnchor::BottomRight,
-            frame_w.saturating_sub(hud_w),
-            frame_h.saturating_sub(hud_h),
-        ),
+        (HudAnchor::TopRight, frame_w - hud_w, 0),
+        (HudAnchor::BottomRight, frame_w - hud_w, frame_h - hud_h),
         (HudAnchor::TopLeft, 0, 0),
-        (HudAnchor::BottomLeft, 0, frame_h.saturating_sub(hud_h)),
+        (HudAnchor::BottomLeft, 0, frame_h - hud_h),
     ];
     for (anchor, ax, ay) in candidates {
         let overlap_x =
@@ -248,10 +280,10 @@ pub fn choose_hud_anchor(region: PixelRect, frame_w: u32, frame_h: u32) -> HudAn
         let overlap_y =
             ay < region.y.saturating_add(region.height) && region.y < ay.saturating_add(hud_h);
         if !(overlap_x && overlap_y) {
-            return anchor;
+            return Some(anchor);
         }
     }
-    HudAnchor::TopRight
+    None
 }
 
 /// Parse a region geometry string in either `slurp`/`grim` format (`"X,Y WxH"`) or CSV (`"X,Y,W,H"`).
@@ -275,13 +307,17 @@ pub fn parse_region_spec(raw: &str) -> Result<LogicalRegion, VideoError> {
         }
         (parts[0], parts[1], parts[2], parts[3])
     };
+    let parse_i = |val: &str| -> Result<i32, VideoError> {
+        val.parse::<i32>()
+            .map_err(|_| VideoError::InvalidGeometry(format!("invalid integer '{val}' in '{raw}'")))
+    };
     let parse_u = |val: &str| -> Result<u32, VideoError> {
         val.parse::<u32>()
             .map_err(|_| VideoError::InvalidGeometry(format!("invalid integer '{val}' in '{raw}'")))
     };
     let reg = LogicalRegion {
-        x: parse_u(x)?,
-        y: parse_u(y)?,
+        x: parse_i(x)?,
+        y: parse_i(y)?,
         width: parse_u(width)?,
         height: parse_u(height)?,
     };
@@ -293,16 +329,26 @@ pub fn parse_region_spec(raw: &str) -> Result<LogicalRegion, VideoError> {
     Ok(reg)
 }
 
-/// Convert an output-logical [`LogicalRegion`] into an even-aligned physical [`PixelRect`].
+/// Convert a global/output-logical [`LogicalRegion`] into an even-aligned physical [`PixelRect`].
 pub fn logical_region_to_physical(
     region: LogicalRegion,
     output: &OutputInfo,
 ) -> Result<PixelRect, VideoError> {
-    let sx = output.scale_x.max(1.0);
-    let sy = output.scale_y.max(1.0);
+    let sx = if output.scale_x.is_finite() && output.scale_x > 0.0 {
+        output.scale_x
+    } else {
+        1.0
+    };
+    let sy = if output.scale_y.is_finite() && output.scale_y > 0.0 {
+        output.scale_y
+    } else {
+        1.0
+    };
+    let rel_x = region.x.saturating_sub(output.logical_x).max(0) as u32;
+    let rel_y = region.y.saturating_sub(output.logical_y).max(0) as u32;
     let phys = PixelRect {
-        x: (f64::from(region.x) * sx).round() as u32,
-        y: (f64::from(region.y) * sy).round() as u32,
+        x: (f64::from(rel_x) * sx).round() as u32,
+        y: (f64::from(rel_y) * sy).round() as u32,
         width: (f64::from(region.width) * sx).round() as u32,
         height: (f64::from(region.height) * sy).round() as u32,
     };
@@ -314,3 +360,5 @@ pub fn format_duration_mmss(duration_ms: u64) -> String {
     let total_secs = duration_ms / 1000;
     format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
 }
+
+pub use crate::control::downsample_poster_rgba;

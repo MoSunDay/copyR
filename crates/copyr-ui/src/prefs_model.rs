@@ -80,6 +80,7 @@ pub struct PrefsState {
     pub backend_label: String,
     pub disk_usage_label: String,
     pub status_banner: Option<(bool, String)>,
+    pub window_height: f32,
     pub scroll_y: f32,
     pub dirty: bool,
 }
@@ -102,8 +103,12 @@ pub enum PrefsEvent {
     StepNumber(NumericStep),
     FocusFilter(bool),
     FilterPushChar(char),
+    FilterPushStr(String),
     FilterBackspace,
     FilterClear,
+    WindowResized {
+        height: f32,
+    },
     ScrollBy(f32),
     OpenCapture {
         target: ShortcutTarget,
@@ -168,6 +173,7 @@ pub fn init_prefs_state(
         backend_label,
         disk_usage_label,
         status_banner,
+        window_height: 560.0,
         scroll_y: 0.0,
         dirty: false,
     }

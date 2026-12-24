@@ -15,6 +15,9 @@ fn parses_and_formats_copyq_shortcuts_with_roundtrip_idempotence() {
         ("shift+sysrq", "Shift+Print"),
         ("return", "Enter"),
         ("escape", "Esc"),
+        ("Ctrl++", "Ctrl+Plus"),
+        ("Ctrl+Plus", "Ctrl+Plus"),
+        ("+", "Plus"),
     ];
     for (input, expected) in cases {
         let parsed = parse_shortcut(input).unwrap_or_else(|e| panic!("parse '{input}': {e}"));
@@ -102,7 +105,7 @@ fn dispatches_actions_safely_across_all_ui_input_modes() {
         DispatchResult::Action(AppAction::CancelOrHide)
     );
 
-    // 2. SearchInput: Esc clears filter first, then hides; Del edits query; F7 still toggles preview.
+    // 2. SearchInput: Esc clears filter first, then hides; Del & Ctrl+C/V work on selected item; F7 toggles preview.
     assert_eq!(
         resolve_app_action(
             esc,
@@ -134,7 +137,19 @@ fn dispatches_actions_safely_across_all_ui_input_modes() {
             },
             &table
         ),
-        DispatchResult::PassToInput
+        DispatchResult::Action(AppAction::DeleteItem)
+    );
+    let ctrl_c = parse_shortcut("Ctrl+C").expect("Ctrl+C");
+    assert_eq!(
+        resolve_app_action(
+            ctrl_c,
+            None,
+            UiInputMode::SearchInput {
+                has_filter_text: true
+            },
+            &table
+        ),
+        DispatchResult::Action(AppAction::CopySelectedItems)
     );
     assert_eq!(
         resolve_app_action(

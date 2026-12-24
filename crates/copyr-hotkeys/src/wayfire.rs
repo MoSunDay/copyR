@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::global::{global_action_catalog, GlobalAction, GlobalShortcutTable};
 use crate::key::{format_shortcut, HotkeyError, KeyCode, Shortcut};
+use crate::wayfire_tokens::{key_to_wayfire_token, quote_wayfire_bin, split_wayfire_binding_atoms};
 
 /// Start marker delimiting the copyR-owned section inside `[command]` of `wayfire.ini`.
 pub const MANAGED_BEGIN: &str = "# BEGIN copyR managed shortcuts";
@@ -106,9 +107,10 @@ pub fn render_wayfire_managed_block(
             meta.wayfire_suffix,
             wf_bindings.join(" | ")
         ));
+        let quoted_bin = quote_wayfire_bin(copyr_bin);
         lines.push(format!(
             "command_{} = {} {}",
-            meta.wayfire_suffix, copyr_bin, meta.cli_subcommand
+            meta.wayfire_suffix, quoted_bin, meta.cli_subcommand
         ));
         count += 1;
     }
@@ -314,70 +316,10 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<(), HotkeyError> {
     res
 }
 
-fn split_wayfire_binding_atoms(raw: &str) -> BTreeSet<String> {
-    raw.split('|')
-        .map(|part| {
-            part.split_whitespace()
-                .map(|tok| tok.to_ascii_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 fn join_lines(lines: &[String], trailing_newline: bool) -> String {
     let mut joined = lines.join("\n");
     if trailing_newline && !joined.is_empty() {
         joined.push('\n');
     }
     joined
-}
-
-fn key_to_wayfire_token(key: KeyCode) -> Result<String, HotkeyError> {
-    match key {
-        KeyCode::Char(c) if c.is_ascii_alphanumeric() => {
-            Ok(format!("KEY_{}", c.to_ascii_uppercase()))
-        }
-        KeyCode::Char('-') => Ok(String::from("KEY_MINUS")),
-        KeyCode::Char('=') => Ok(String::from("KEY_EQUAL")),
-        KeyCode::Char('[') => Ok(String::from("KEY_LEFTBRACE")),
-        KeyCode::Char(']') => Ok(String::from("KEY_RIGHTBRACE")),
-        KeyCode::Char(';') => Ok(String::from("KEY_SEMICOLON")),
-        KeyCode::Char('\'') => Ok(String::from("KEY_APOSTROPHE")),
-        KeyCode::Char(',') => Ok(String::from("KEY_COMMA")),
-        KeyCode::Char('.') => Ok(String::from("KEY_DOT")),
-        KeyCode::Char('/') => Ok(String::from("KEY_SLASH")),
-        KeyCode::Char('\\') => Ok(String::from("KEY_BACKSLASH")),
-        KeyCode::Char('`') => Ok(String::from("KEY_GRAVE")),
-        KeyCode::F1 => Ok(String::from("KEY_F1")),
-        KeyCode::F2 => Ok(String::from("KEY_F2")),
-        KeyCode::F3 => Ok(String::from("KEY_F3")),
-        KeyCode::F4 => Ok(String::from("KEY_F4")),
-        KeyCode::F5 => Ok(String::from("KEY_F5")),
-        KeyCode::F6 => Ok(String::from("KEY_F6")),
-        KeyCode::F7 => Ok(String::from("KEY_F7")),
-        KeyCode::F8 => Ok(String::from("KEY_F8")),
-        KeyCode::F9 => Ok(String::from("KEY_F9")),
-        KeyCode::F10 => Ok(String::from("KEY_F10")),
-        KeyCode::F11 => Ok(String::from("KEY_F11")),
-        KeyCode::F12 => Ok(String::from("KEY_F12")),
-        KeyCode::Enter => Ok(String::from("KEY_ENTER")),
-        KeyCode::Esc => Ok(String::from("KEY_ESC")),
-        KeyCode::Tab => Ok(String::from("KEY_TAB")),
-        KeyCode::Backspace => Ok(String::from("KEY_BACKSPACE")),
-        KeyCode::Space => Ok(String::from("KEY_SPACE")),
-        KeyCode::Del => Ok(String::from("KEY_DELETE")),
-        KeyCode::Ins => Ok(String::from("KEY_INSERT")),
-        KeyCode::Home => Ok(String::from("KEY_HOME")),
-        KeyCode::End => Ok(String::from("KEY_END")),
-        KeyCode::PageUp => Ok(String::from("KEY_PAGEUP")),
-        KeyCode::PageDown => Ok(String::from("KEY_PAGEDOWN")),
-        KeyCode::Up => Ok(String::from("KEY_UP")),
-        KeyCode::Down => Ok(String::from("KEY_DOWN")),
-        KeyCode::Left => Ok(String::from("KEY_LEFT")),
-        KeyCode::Right => Ok(String::from("KEY_RIGHT")),
-        KeyCode::Print => Ok(String::from("KEY_PRINT")),
-        KeyCode::Char(other) => Err(HotkeyError::UnsupportedWayfireKey(other.to_string())),
-    }
 }

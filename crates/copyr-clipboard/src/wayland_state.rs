@@ -20,8 +20,12 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
 };
 
-use crate::mime::{advertised_mimes_for_payload, encode_payload_for_mime, ClipboardPayload};
-use crate::pipe::write_all_nonblocking_fd;
+use crate::mime::{advertised_mimes_for_payload, ClipboardPayload, INTERNAL_MARKER_MIME};
+use crate::mime_cache::encode_payload_for_mime_cached;
+use crate::pipe::{
+    try_write_nonblocking_inline, write_all_nonblocking_fd, write_slice_nonblocking_fd,
+    INLINE_PIPE_WRITE_MAX_BYTES,
+};
 
 /// Unified wrapper over `ext` and `wlr` data-control offers.
 pub enum AnyOffer {
@@ -142,16 +146,49 @@ pub(crate) fn handle_source_send(
     mime_type: &str,
     fd: OwnedFd,
 ) {
-    if let Some(payload) = state.published_sources.get(source_id) {
-        let payload = Arc::clone(payload);
-        let mime = mime_type.to_string();
-        let _ = std::thread::Builder::new()
-            .name(String::from("copyr-clip-send"))
-            .spawn(move || {
-                let bytes = encode_payload_for_mime(&payload, &mime);
-                let _ = write_all_nonblocking_fd(fd, &bytes, std::time::Duration::from_secs(15));
-            });
+    let Some(payload) = state.published_sources.get(source_id) else {
+        return;
+    };
+    let can_try_inline = mime_type == INTERNAL_MARKER_MIME
+        || matches!(
+            payload.as_ref(),
+            ClipboardPayload::Text { .. } | ClipboardPayload::FileUri { .. }
+        )
+        || matches!(
+            payload.as_ref(),
+            ClipboardPayload::ImagePng { png_bytes, .. }
+                if mime_type == "image/png" && png_bytes.len() <= INLINE_PIPE_WRITE_MAX_BYTES
+        );
+    if can_try_inline {
+        let bytes = encode_payload_for_mime_cached(payload, mime_type);
+        match try_write_nonblocking_inline(fd, &bytes) {
+            Ok(()) => return,
+            Err((rem_fd, written)) => {
+                let payload = Arc::clone(payload);
+                let mime = mime_type.to_string();
+                let _ = std::thread::Builder::new()
+                    .name(String::from("copyr-clip-send"))
+                    .spawn(move || {
+                        let bytes = encode_payload_for_mime_cached(&payload, &mime);
+                        let _ = write_slice_nonblocking_fd(
+                            rem_fd,
+                            &bytes,
+                            written,
+                            std::time::Duration::from_secs(15),
+                        );
+                    });
+                return;
+            }
+        }
     }
+    let payload = Arc::clone(payload);
+    let mime = mime_type.to_string();
+    let _ = std::thread::Builder::new()
+        .name(String::from("copyr-clip-send"))
+        .spawn(move || {
+            let bytes = encode_payload_for_mime_cached(&payload, &mime);
+            let _ = write_all_nonblocking_fd(fd, &bytes, std::time::Duration::from_secs(15));
+        });
 }
 
 pub(crate) fn handle_source_cancelled(state: &mut LoopState, source: AnySource) {

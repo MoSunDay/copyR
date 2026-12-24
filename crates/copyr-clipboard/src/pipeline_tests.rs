@@ -246,8 +246,8 @@ fn video_ingest_records_once_and_suppresses_path_and_uri_clipboard_echoes() {
         frame_count: 90,
         fps: 30,
         byte_len: 350_000,
-        mime: String::from("video/mp4"),
-        file_path: path.clone(),
+        mime: copyr_core::SharedStr::from("video/mp4"),
+        file_path: copyr_core::SharedStr::from(path.as_str()),
     };
 
     let out = ingest_video_mp4(

@@ -6,13 +6,13 @@ use copyr_core::{ClipboardItem, ItemContent};
 use tiny_skia::Pixmap;
 
 use crate::canvas::{
-    blit_rgba_actual_clipped, blit_rgba_scaled, fill_rounded_rect, stroke_rounded_rect, HitTarget,
-    ThemePalette, UiRect,
+    blit_rgba_actual_clipped, blit_rgba_scaled_cached, fill_rounded_rect, stroke_rounded_rect,
+    HitTarget, ThemePalette, UiRect,
 };
 use crate::main_model::{
     format_byte_size, format_short_time, DecodedThumb, MainEvent, MainViewState,
 };
-use crate::main_overlays::{source_label, wrap_text_lines, PreviewZoomMode};
+use crate::main_overlays::{source_label, wrap_text_ranges_cached_keyed, PreviewZoomMode};
 use crate::main_rows::fit_rect;
 use crate::text::draw_text_line;
 use crate::video_render::render_video_preview;
@@ -66,6 +66,49 @@ pub fn compute_main_layout(
     }
 }
 
+/// Compute the maximum valid vertical scroll offset for the `F7` preview pane (Bug #6).
+pub(crate) fn max_preview_scroll(
+    state: &MainViewState,
+    selected_item: Option<&ClipboardItem>,
+) -> f32 {
+    if !state.show_preview {
+        return 0.0;
+    }
+    let Some(item) = selected_item else {
+        return 0.0;
+    };
+    let width = state.window_width as f32;
+    let height = state.window_height as f32;
+    let content_area = UiRect {
+        x: 12.0,
+        y: 56.0,
+        w: (width - 24.0).max(200.0),
+        h: (height - 90.0).max(60.0),
+    };
+    let (_, Some(area)) = compute_main_layout(content_area, width, true) else {
+        return 0.0;
+    };
+    match &item.content {
+        ItemContent::Text { body, .. } => {
+            let body_w = (area.w - 20.0).max(80.0);
+            let body_h = (area.h - 48.0).max(40.0);
+            let ranges = wrap_text_ranges_cached_keyed(
+                item.content_hash.as_str(),
+                body,
+                body_w - 16.0,
+                12.5,
+            );
+            let total_h = 8.0 + (ranges.len() as f32) * 19.0 + 10.0;
+            (total_h - body_h).max(0.0)
+        }
+        ItemContent::Image { meta } if state.preview_zoom == PreviewZoomMode::ActualSize => {
+            let img_h = (area.h - 70.0).max(60.0);
+            (meta.height as f32 - img_h).max(0.0)
+        }
+        _ => 0.0,
+    }
+}
+
 /// Render the collapsible `F7` preview pane (full scrollable text or full-res/1:1 image).
 #[allow(clippy::too_many_arguments)]
 pub fn render_preview_pane(
@@ -107,6 +150,7 @@ pub fn render_preview_pane(
             area,
             scale,
             state.preview_scroll_y,
+            item.content_hash.as_str(),
             body,
             *char_count,
             *line_count,
@@ -116,8 +160,8 @@ pub fn render_preview_pane(
         ),
         ItemContent::Image { meta } => {
             let decoded = full_images
-                .get(&item.content_hash)
-                .or_else(|| thumbs.get(&item.content_hash));
+                .get(item.content_hash.as_str())
+                .or_else(|| thumbs.get(item.content_hash.as_str()));
             render_image_preview(
                 pixmap,
                 area,
@@ -133,7 +177,7 @@ pub fn render_preview_pane(
             );
         }
         ItemContent::Video { meta } => {
-            let poster = thumbs.get(&item.content_hash);
+            let poster = thumbs.get(item.content_hash.as_str());
             render_video_preview(pixmap, area, scale, item, meta, poster, pal, hits);
         }
     }
@@ -145,6 +189,7 @@ fn render_text_preview(
     area: UiRect,
     scale: f32,
     scroll_y: f32,
+    content_hash: &str,
     body: &str,
     char_count: usize,
     line_count: usize,
@@ -198,20 +243,17 @@ fn render_text_preview(
     };
     fill_rounded_rect(pixmap, body_rect, 6.0, pal.bg, scale);
 
-    let lines = wrap_text_lines(body, body_rect.w - 16.0, 12.5);
+    let ranges = wrap_text_ranges_cached_keyed(content_hash, body, body_rect.w - 16.0, 12.5);
     let line_h = 19.0;
-    let mut y = body_rect.y + 8.0 - scroll_y;
-    for line in &lines {
-        if y + line_h < body_rect.y {
-            y += line_h;
-            continue;
-        }
+    let first_idx = ((scroll_y - 8.0).max(0.0) / line_h).floor() as usize;
+    let mut y = body_rect.y + 8.0 + (first_idx as f32) * line_h - scroll_y;
+    for r in ranges.iter().skip(first_idx) {
         if y > body_rect.y + body_rect.h - 10.0 {
             break;
         }
         draw_text_line(
             pixmap,
-            line,
+            &body[r.clone()],
             body_rect.x + 8.0,
             y,
             12.5,
@@ -293,7 +335,15 @@ fn render_image_preview(
         match state.preview_zoom {
             PreviewZoomMode::Fit => {
                 let fitted = fit_rect(img.width, img.height, img_box);
-                blit_rgba_scaled(pixmap, &img.rgba, img.width, img.height, fitted, scale);
+                blit_rgba_scaled_cached(
+                    pixmap,
+                    item.content_hash.as_str(),
+                    &img.rgba,
+                    img.width,
+                    img.height,
+                    fitted,
+                    scale,
+                );
             }
             PreviewZoomMode::ActualSize => {
                 blit_rgba_actual_clipped(

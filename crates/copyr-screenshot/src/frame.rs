@@ -37,6 +37,40 @@ pub enum PixelFormat {
     Rgbx8888,
 }
 
+/// Return upright post-transform physical `(width, height)` for an output panel mode.
+pub fn effective_physical_size(phys_w: u32, phys_h: u32, transform: OutputTransform) -> (u32, u32) {
+    match transform {
+        OutputTransform::Rot90
+        | OutputTransform::Rot270
+        | OutputTransform::Flipped90
+        | OutputTransform::Flipped270 => (phys_h, phys_w),
+        _ => (phys_w, phys_h),
+    }
+}
+
+/// A single `zwlr_screencopy_frame_v1.buffer` format candidate advertised by the compositor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WlrBufferCandidate {
+    pub format: wl_shm::Format,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+}
+
+/// Select the highest-priority supported SHM candidate from `zwlr_screencopy_v1` `buffer` events.
+pub fn select_best_wlr_buffer(
+    candidates: &[WlrBufferCandidate],
+) -> Option<(PixelFormat, WlrBufferCandidate)> {
+    let formats: Vec<wl_shm::Format> = candidates.iter().map(|c| c.format).collect();
+    let best = select_best_shm_format(&formats)?;
+    let wl = pixel_format_to_wl(best);
+    candidates
+        .iter()
+        .copied()
+        .find(|c| c.format == wl)
+        .map(|cand| (best, cand))
+}
+
 /// Logical and physical geometry of a Wayland display output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutputInfo {
@@ -194,17 +228,22 @@ pub fn convert_shm_to_rgba(
         let src_y = if y_invert { h - 1 - dst_y } else { dst_y };
         let src_row = &raw[src_y * s..src_y * s + w * 4];
         let dst_row = &mut out[dst_y * w * 4..(dst_y + 1) * w * 4];
-
-        for (src_px, dst_px) in src_row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst_row.as_chunks_mut::<4>().0)
-        {
-            *dst_px = swizzle_to_rgba(*src_px, format);
-        }
+        swizzle_row_to_rgba(src_row, dst_row, format);
     }
     Ok(out)
+}
+
+/// Apply a Wayland output rotation/reflection, moving `rgba` with zero copies for `Normal`.
+pub fn apply_output_transform_owned(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    transform: OutputTransform,
+) -> (u32, u32, Vec<u8>) {
+    if transform == OutputTransform::Normal {
+        return (width, height, rgba);
+    }
+    apply_output_transform(&rgba, width, height, transform)
 }
 
 /// Apply a Wayland output rotation/reflection so captured buffers appear upright on screen.
@@ -247,11 +286,17 @@ pub fn crop_rgba(
     frame: &CapturedFrame,
     rect: PixelRect,
 ) -> Result<(u32, u32, Vec<u8>), ScreenshotError> {
-    if rect.width == 0 || rect.height == 0 || frame.width == 0 || frame.height == 0 {
+    if rect.width == 0
+        || rect.height == 0
+        || frame.width == 0
+        || frame.height == 0
+        || rect.x >= frame.width
+        || rect.y >= frame.height
+    {
         return Err(ScreenshotError::InvalidCrop);
     }
-    let x0 = rect.x.min(frame.width.saturating_sub(1));
-    let y0 = rect.y.min(frame.height.saturating_sub(1));
+    let x0 = rect.x;
+    let y0 = rect.y;
     let x1 = rect.x.saturating_add(rect.width).min(frame.width);
     let y1 = rect.y.saturating_add(rect.height).min(frame.height);
     if x1 <= x0 || y1 <= y0 {
@@ -272,18 +317,51 @@ pub fn crop_rgba(
     Ok((cw as u32, ch as u32, out))
 }
 
-#[inline]
-fn swizzle_to_rgba(px: [u8; 4], format: PixelFormat) -> [u8; 4] {
+/// Hoisted format dispatch enabling LLVM auto-vectorization and `memcpy` on `Abgr8888`.
+fn swizzle_row_to_rgba(src_row: &[u8], dst_row: &mut [u8], format: PixelFormat) {
+    if format == PixelFormat::Abgr8888 {
+        dst_row.copy_from_slice(src_row);
+        return;
+    }
+    let src = src_row.as_chunks::<4>().0;
+    let dst = dst_row.as_chunks_mut::<4>().0;
     match format {
-        // Little-endian 32-bit packed formats:
-        PixelFormat::Argb8888 => [px[2], px[1], px[0], px[3]],
-        PixelFormat::Xrgb8888 => [px[2], px[1], px[0], 255],
-        PixelFormat::Abgr8888 => [px[0], px[1], px[2], px[3]],
-        PixelFormat::Xbgr8888 => [px[0], px[1], px[2], 255],
-        PixelFormat::Bgra8888 => [px[1], px[2], px[3], px[0]],
-        PixelFormat::Bgrx8888 => [px[1], px[2], px[3], 255],
-        PixelFormat::Rgba8888 => [px[3], px[2], px[1], px[0]],
-        PixelFormat::Rgbx8888 => [px[3], px[2], px[1], 255],
+        PixelFormat::Xrgb8888 => {
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                *d = [s[2], s[1], s[0], 255];
+            }
+        }
+        PixelFormat::Argb8888 => {
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                *d = [s[2], s[1], s[0], s[3]];
+            }
+        }
+        PixelFormat::Xbgr8888 => {
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                *d = [s[0], s[1], s[2], 255];
+            }
+        }
+        PixelFormat::Bgrx8888 => {
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                *d = [s[1], s[2], s[3], 255];
+            }
+        }
+        PixelFormat::Bgra8888 => {
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                *d = [s[1], s[2], s[3], s[0]];
+            }
+        }
+        PixelFormat::Rgbx8888 => {
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                *d = [s[3], s[2], s[1], 255];
+            }
+        }
+        PixelFormat::Rgba8888 => {
+            for (s, d) in src.iter().zip(dst.iter_mut()) {
+                *d = [s[3], s[2], s[1], s[0]];
+            }
+        }
+        PixelFormat::Abgr8888 => unreachable!(),
     }
 }
 

@@ -102,7 +102,6 @@ fn dispatch_search_input(
                 return DispatchResult::Unhandled;
             }
             KeyCode::Backspace
-            | KeyCode::Del
             | KeyCode::Left
             | KeyCode::Right
             | KeyCode::Home
@@ -123,19 +122,7 @@ fn dispatch_search_input(
         return DispatchResult::PassToInput;
     }
 
-    // Preserve standard text-box Ctrl+C / Ctrl+V / Ctrl+A / Ctrl+X while typing a search query.
-    if shortcut.modifiers.ctrl
-        && !shortcut.modifiers.alt
-        && !shortcut.modifiers.shift
-        && !shortcut.modifiers.super_key
-        && matches!(
-            shortcut.key,
-            KeyCode::Char('A') | KeyCode::Char('C') | KeyCode::Char('V') | KeyCode::Char('X')
-        )
-    {
-        return DispatchResult::PassToInput;
-    }
-
+    // Bug #3: search box has no selection/caret; let Del, Ctrl+C, Ctrl+V dispatch bound item actions.
     if let Some(action) = lookup_bound_action(shortcut, table) {
         return DispatchResult::Action(action);
     }

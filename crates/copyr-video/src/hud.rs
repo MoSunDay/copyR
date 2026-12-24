@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use copyr_screenshot::{create_shm_mapping, create_wl_shm_buffer, mapping_as_mut_slice};
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
     wl_surface,
@@ -17,12 +18,16 @@ use wayland_protocols::wp::viewporter::client::{
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
-    zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+    zwlr_layer_surface_v1::{self, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
 use crate::hud_render::{
-    hit_test_hud, write_hud_argb8888, HudHitAction, HUD_BUFFER_SCALE, HUD_LOGICAL_HEIGHT,
+    hit_test_hud, HudHitAction, HUD_BUFFER_SCALE, HUD_LOGICAL_HEIGHT, HUD_LOGICAL_MARGIN,
     HUD_LOGICAL_WIDTH,
+};
+use crate::hud_template::{
+    build_hud_template, hud_dynamic_damage_rect, poll_fd_ready, render_hud_tick_argb8888,
+    wl_hud_anchor,
 };
 use crate::model::HudAnchor;
 
@@ -100,8 +105,9 @@ fn run_hud_loop(
         &qh,
         (),
     );
-    layer_surface.set_anchor(wl_anchor(anchor));
-    layer_surface.set_margin(12, 12, 12, 12);
+    let m = HUD_LOGICAL_MARGIN as i32;
+    layer_surface.set_anchor(wl_hud_anchor(anchor));
+    layer_surface.set_margin(m, m, m, m);
     layer_surface.set_exclusive_zone(-1);
     layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer_surface.set_size(HUD_LOGICAL_WIDTH, HUD_LOGICAL_HEIGHT);
@@ -128,15 +134,18 @@ fn run_hud_loop(
         &qh,
     );
 
-    let mut last_draw = Instant::now() - Duration::from_secs(1);
+    let hud_tpl = build_hud_template(rec_w, rec_h, HUD_BUFFER_SCALE);
+    let dyn_dmg = hud_dynamic_damage_rect(HUD_BUFFER_SCALE);
+    let mut last_half_sec: Option<u64> = None;
     while !done_flag.load(Ordering::Acquire) && !state.closed {
-        if state.configured && last_draw.elapsed() >= Duration::from_millis(250) {
-            let elapsed_ms = started_at.elapsed().as_millis() as u64;
-            write_hud_argb8888(
+        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+        let half_sec = elapsed_ms / 500;
+        if state.configured && last_half_sec != Some(half_sec) {
+            let first = last_half_sec.is_none();
+            render_hud_tick_argb8888(
+                &hud_tpl,
                 elapsed_ms,
-                rec_w,
-                rec_h,
-                HUD_BUFFER_SCALE,
+                first,
                 mapping_as_mut_slice(&mut mapping),
             );
             if let Some(vp) = viewport.as_ref() {
@@ -145,10 +154,15 @@ fn run_hud_loop(
                 surface.set_buffer_scale(HUD_BUFFER_SCALE as i32);
             }
             surface.attach(Some(&buffer), 0, 0);
-            surface.damage_buffer(0, 0, bw as i32, bh as i32);
+            let (dx, dy, dw, dh) = if first {
+                (0, 0, bw as i32, bh as i32)
+            } else {
+                dyn_dmg
+            };
+            surface.damage_buffer(dx, dy, dw, dh);
             surface.commit();
             let _ = conn.flush();
-            last_draw = Instant::now();
+            last_half_sec = Some(half_sec);
         }
 
         poll_hud_once(&conn, &mut queue, &mut state, Duration::from_millis(80));
@@ -164,24 +178,15 @@ fn run_hud_loop(
         }
     }
 
-    if let Some(vp) = viewport {
-        vp.destroy();
-    }
-    layer_surface.destroy();
-    surface.destroy();
-    buffer.destroy();
-    pool.destroy();
-    let _ = conn.flush();
+    let _ = (
+        viewport.map(|vp| vp.destroy()),
+        layer_surface.destroy(),
+        surface.destroy(),
+        buffer.destroy(),
+        pool.destroy(),
+        conn.flush(),
+    );
     Ok(())
-}
-
-fn wl_anchor(anchor: HudAnchor) -> Anchor {
-    match anchor {
-        HudAnchor::TopRight => Anchor::Top | Anchor::Right,
-        HudAnchor::BottomRight => Anchor::Bottom | Anchor::Right,
-        HudAnchor::TopLeft => Anchor::Top | Anchor::Left,
-        HudAnchor::BottomLeft => Anchor::Bottom | Anchor::Left,
-    }
 }
 
 fn poll_hud_once(
@@ -192,23 +197,23 @@ fn poll_hud_once(
 ) {
     let _ = conn.flush();
     let Some(guard) = queue.prepare_read() else {
-        let _ = queue.dispatch_pending(state);
+        state.closed |= queue.dispatch_pending(state).is_err();
         return;
     };
-    let mut pfd = libc::pollfd {
-        fd: guard.connection_fd().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
     let timeout_ms = (slice.as_millis() as i32).clamp(1, 100);
-    // SAFETY: valid single pollfd on active Wayland socket.
-    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-        let _ = guard.read();
-    } else {
-        drop(guard);
+    match poll_fd_ready(guard.connection_fd().as_raw_fd(), timeout_ms) {
+        Ok(true) => {
+            if let Err(err) = guard.read() {
+                state.closed |= !matches!(&err, WaylandError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+            }
+        }
+        Ok(false) => drop(guard),
+        Err(_) => {
+            drop(guard);
+            state.closed = true;
+        }
     }
-    let _ = queue.dispatch_pending(state);
+    state.closed |= queue.dispatch_pending(state).is_err();
 }
 
 #[derive(Default)]
@@ -370,20 +375,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for HudState {
 }
 
 macro_rules! noop_hud_dispatch {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl Dispatch<$ty, ()> for HudState {
-                fn event(
-                    _: &mut Self,
-                    _: &$ty,
-                    _: <$ty as Proxy>::Event,
-                    _: &(),
-                    _: &Connection,
-                    _: &QueueHandle<Self>,
-                ) {}
-            }
-        )+
-    };
+    ($($ty:ty),+ $(,)?) => {$(
+        impl Dispatch<$ty, ()> for HudState {
+            fn event(_: &mut Self, _: &$ty, _: <$ty as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+    )+};
 }
 
 noop_hud_dispatch!(

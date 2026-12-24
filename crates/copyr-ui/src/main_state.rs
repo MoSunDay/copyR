@@ -11,6 +11,7 @@ use crate::main_model::{is_inline_editing, visible_items, MainCommand, MainEvent
 use crate::main_overlays::{
     apply_context_menu_action, ContextMenuState, DetailModal, PreviewZoomMode,
 };
+use crate::main_preview_render::max_preview_scroll;
 
 /// Pure state transition for the main history window.
 pub fn reduce_main_event(
@@ -64,6 +65,8 @@ pub fn reduce_main_event(
         }
         MainEvent::ClearSearch => {
             next.filter_query.clear();
+            next.filter_focused = false;
+            next.multi_selected_ids.clear();
             next.selected_pos = 0;
             next.scroll_y = 0.0;
             next.preview_scroll_y = 0.0;
@@ -90,7 +93,9 @@ pub fn reduce_main_event(
             (next, None)
         }
         MainEvent::ScrollPreview(delta) => {
-            next.preview_scroll_y = (next.preview_scroll_y + delta).max(0.0);
+            let selected = filtered.get(next.selected_pos).map(|(_, it)| *it);
+            let max_p = max_preview_scroll(&next, selected);
+            next.preview_scroll_y = (next.preview_scroll_y + delta).clamp(0.0, max_p);
             (next, None)
         }
         MainEvent::SaveSelectedImagePng => {
@@ -134,6 +139,9 @@ pub fn reduce_main_event(
             let changed = w != next.window_width || h != next.window_height;
             next.window_width = w;
             next.window_height = h;
+            let selected = filtered.get(next.selected_pos).map(|(_, it)| *it);
+            let max_p = max_preview_scroll(&next, selected);
+            next.preview_scroll_y = next.preview_scroll_y.clamp(0.0, max_p);
             let cmd = changed.then_some(MainCommand::PersistWindowGeometry {
                 width: w,
                 height: h,
@@ -200,9 +208,72 @@ fn reduce_ime_commit(mut next: MainViewState, text: &str) -> (MainViewState, Opt
     } else {
         next.filter_focused = true;
         next.filter_query.push_str(text);
+        next.multi_selected_ids.clear();
         next.selected_pos = 0;
         next.scroll_y = 0.0;
         next.preview_scroll_y = 0.0;
     }
     (next, None)
+}
+
+#[cfg(test)]
+mod bug_regression_tests {
+    use super::*;
+    use crate::main_model::init_main_view_state;
+    use copyr_core::{default_history_policy, empty_history, push_item, text_draft, ItemSource};
+    use copyr_hotkeys::{default_app_shortcut_table, parse_shortcut};
+
+    #[test]
+    fn search_clear_exits_focus_preview_scroll_clamps_and_f2_scrolls_bottom_row() {
+        let policy = default_history_policy();
+        let mut h = empty_history();
+        for i in 0..16u64 {
+            h = push_item(
+                &h,
+                text_draft(format!("line {i}"), ItemSource::Clipboard),
+                &policy,
+                i,
+            )
+            .state;
+        }
+        let table = default_app_shortcut_table();
+        let mut st = init_main_view_state(&copyr_config::default_config());
+        st.window_width = 900;
+        st.window_height = 420;
+
+        // Bug #3: type-to-search enters focus; Esc or empty Backspace exits focus so 1..9 works again.
+        let (st2, _) = reduce_main_event(
+            &st,
+            &h,
+            MainEvent::KeyPressed {
+                shortcut: parse_shortcut("L").unwrap(),
+                typed_char: Some('l'),
+            },
+            &table,
+        );
+        assert!(st2.filter_focused && st2.filter_query == "l");
+        let (st3, _) = reduce_main_event(
+            &st2,
+            &h,
+            MainEvent::KeyPressed {
+                shortcut: parse_shortcut("Backspace").unwrap(),
+                typed_char: None,
+            },
+            &table,
+        );
+        assert!(!st3.filter_focused && st3.filter_query.is_empty());
+
+        // Bug #6: F7 preview_scroll_y clamps to real content max (short text -> 0.0).
+        let mut pst = st3.clone();
+        pst.show_preview = true;
+        let (pst2, _) = reduce_main_event(&pst, &h, MainEvent::ScrollPreview(5000.0), &table);
+        assert_eq!(pst2.preview_scroll_y, 0.0);
+
+        // Bug #13: F2 on bottom row expands editor and scrolls it into view.
+        let mut bst = st3;
+        bst.selected_pos = h.items.len() - 1;
+        let (bst2, _) = reduce_main_event(&bst, &h, MainEvent::EditCurrentItem, &table);
+        assert!(bst2.editing_item_id.is_some());
+        assert!(bst2.scroll_y > 0.0);
+    }
 }

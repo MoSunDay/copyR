@@ -299,7 +299,7 @@ OPTIONS:\n  --autostart                   Start daemon if not yet running\n  -V,
 /// Encode a single IPC value as an NDJSON line (`<json>\n`).
 pub fn encode_ndjson_line<T: Serialize>(value: &T) -> Result<String, IpcError> {
     let mut line = serde_json::to_string(value)?;
-    if line.len() > MAX_IPC_LINE_BYTES {
+    if line.len() >= MAX_IPC_LINE_BYTES {
         return Err(IpcError::MessageTooLarge(MAX_IPC_LINE_BYTES));
     }
     line.push('\n');

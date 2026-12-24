@@ -1,7 +1,7 @@
 //! Pure functional anti-drop, anti-double-write clipboard ingestion pipeline.
 
 use copyr_core::{
-    hash_image_png, image_draft_from_png, push_item, text_draft, HistoryPolicy, HistoryState,
+    hash_image_png, image_draft_with_hash, push_item, text_draft, HistoryPolicy, HistoryState,
     ItemSource, PushEffect,
 };
 
@@ -9,9 +9,7 @@ use crate::mime::{ClipboardEvent, ClipboardPayload};
 
 /// Default CopyQ-aligned duplicate-burst debounce window (150 ms).
 pub const DEFAULT_DEBOUNCE_MS: u64 = 150;
-
-/// Default self-origin hash suppression window (1500 ms) guarding against external clipboard bridges
-/// that re-publish our own write without preserving `application/x-copyr-internal`.
+/// Default self-origin hash suppression window (1500 ms) against echo bridges.
 pub const DEFAULT_SELF_SUPPRESS_MS: u64 = 1_500;
 
 /// Pure configuration knobs for the ingestion pipeline.
@@ -21,7 +19,6 @@ pub struct PipelineConfig {
     pub self_suppress_ms: u64,
     pub record_screenshots_when_paused: bool,
 }
-
 /// Default pipeline policy aligned with CopyQ behavior.
 pub fn default_pipeline_config() -> PipelineConfig {
     PipelineConfig {
@@ -30,14 +27,12 @@ pub fn default_pipeline_config() -> PipelineConfig {
         record_screenshots_when_paused: true,
     }
 }
-
 /// Active hash suppression entry created whenever copyR writes to the system clipboard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuppressedHash {
     pub content_hash: String,
     pub expires_at_ms: u64,
 }
-
 /// Diagnostic counters tracked purely inside [`PipelineState`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PipelineStats {
@@ -202,13 +197,13 @@ pub fn ingest_clipboard_event(
     }
 }
 
-/// Ingest a PNG captured directly by `copyR screenshot`, bypassing automatic-monitor pause when
-/// configured and automatically arming self-suppression against subsequent clipboard echo.
+/// Ingest a PNG captured directly by `copyR screenshot` using a precomputed SHA-256 hash.
 #[allow(clippy::too_many_arguments)]
-pub fn ingest_screenshot_png(
+pub fn ingest_screenshot_png_with_hash(
     pipeline: &PipelineState,
     history: &HistoryState,
     png_bytes: Vec<u8>,
+    content_hash: String,
     width: u32,
     height: u32,
     policy: &HistoryPolicy,
@@ -220,11 +215,10 @@ pub fn ingest_screenshot_png(
         next_pipeline.stats.skipped_paused += 1;
         return noop(next_pipeline, history, SkipReason::Paused);
     }
-    if png_bytes.is_empty() || width == 0 || height == 0 {
+    if png_bytes.is_empty() || content_hash.is_empty() || width == 0 || height == 0 {
         return noop(next_pipeline, history, SkipReason::Empty);
     }
 
-    let content_hash = hash_image_png(&png_bytes);
     next_pipeline = arm_self_suppression(
         &next_pipeline,
         content_hash.clone(),
@@ -249,6 +243,28 @@ pub fn ingest_screenshot_png(
     )
 }
 
+/// Ingest a PNG captured directly by `copyR screenshot`, computing its SHA-256 hash.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_screenshot_png(
+    pipeline: &PipelineState,
+    history: &HistoryState,
+    png_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    policy: &HistoryPolicy,
+    config: &PipelineConfig,
+    now_ms: u64,
+) -> IngestOutcome {
+    let hash = if png_bytes.is_empty() {
+        String::new()
+    } else {
+        hash_image_png(&png_bytes)
+    };
+    ingest_screenshot_png_with_hash(
+        pipeline, history, png_bytes, hash, width, height, policy, config, now_ms,
+    )
+}
+
 fn commit_payload(
     mut pipeline: PipelineState,
     history: &HistoryState,
@@ -258,7 +274,7 @@ fn commit_payload(
     now_ms: u64,
 ) -> IngestOutcome {
     match payload {
-        ClipboardPayload::Text { text, .. } => {
+        ClipboardPayload::Text { text, .. } | ClipboardPayload::FileUri { path: text, .. } => {
             let outcome = push_item(history, text_draft(text, source), policy, now_ms);
             match outcome.effect {
                 PushEffect::Ignored => noop(pipeline, history, SkipReason::Empty),
@@ -286,7 +302,13 @@ fn commit_payload(
             height,
             content_hash,
         } => {
-            let draft = image_draft_from_png(&png_bytes, width, height, source);
+            let draft = image_draft_with_hash(
+                content_hash.clone(),
+                png_bytes.len() as u64,
+                width,
+                height,
+                source,
+            );
             let outcome = push_item(history, draft, policy, now_ms);
             match outcome.effect {
                 PushEffect::Ignored => noop(pipeline, history, SkipReason::Empty),
@@ -323,36 +345,14 @@ fn commit_payload(
                 }
             }
         }
-        ClipboardPayload::FileUri { path, .. } => {
-            let outcome = push_item(history, text_draft(path, source), policy, now_ms);
-            match outcome.effect {
-                PushEffect::Ignored => noop(pipeline, history, SkipReason::Empty),
-                PushEffect::Inserted { id, evicted_ids } => {
-                    pipeline.stats.captured_text += 1;
-                    IngestOutcome {
-                        pipeline,
-                        history: outcome.state,
-                        action: IngestAction::StoreText { id, evicted_ids },
-                    }
-                }
-                PushEffect::MovedToTop { id } | PushEffect::UpdatedInPlace { id } => {
-                    pipeline.stats.captured_text += 1;
-                    IngestOutcome {
-                        pipeline,
-                        history: outcome.state,
-                        action: IngestAction::Promoted { id },
-                    }
-                }
-            }
-        }
     }
 }
 
 fn payload_hash(payload: &ClipboardPayload) -> &str {
     match payload {
-        ClipboardPayload::Text { content_hash, .. } => content_hash,
-        ClipboardPayload::ImagePng { content_hash, .. } => content_hash,
-        ClipboardPayload::FileUri { content_hash, .. } => content_hash,
+        ClipboardPayload::Text { content_hash, .. }
+        | ClipboardPayload::ImagePng { content_hash, .. }
+        | ClipboardPayload::FileUri { content_hash, .. } => content_hash,
     }
 }
 
@@ -360,7 +360,7 @@ pub(crate) fn prune_expired_suppression(state: &PipelineState, now_ms: u64) -> P
     let suppressed = state
         .suppressed
         .iter()
-        .filter(|entry| now_ms <= entry.expires_at_ms)
+        .filter(|e| now_ms <= e.expires_at_ms)
         .cloned()
         .collect();
     PipelineState {
@@ -373,14 +373,14 @@ fn is_suppressed(state: &PipelineState, hash: &str, now_ms: u64) -> bool {
     state
         .suppressed
         .iter()
-        .any(|entry| entry.content_hash == hash && now_ms <= entry.expires_at_ms)
+        .any(|e| e.content_hash == hash && now_ms <= e.expires_at_ms)
 }
 
 fn is_debounced(state: &PipelineState, hash: &str, now_ms: u64, window_ms: u64) -> bool {
     state
         .last_seen
         .as_ref()
-        .is_some_and(|(prev_hash, ts)| prev_hash == hash && now_ms.saturating_sub(*ts) < window_ms)
+        .is_some_and(|(h, ts)| h == hash && now_ms.saturating_sub(*ts) < window_ms)
 }
 
 pub(crate) fn noop(

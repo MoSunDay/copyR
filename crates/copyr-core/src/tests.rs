@@ -339,8 +339,8 @@ fn video_items_dedup_search_and_protect_thumbs() {
         frame_count: 135,
         fps: 30,
         byte_len: 524_288,
-        mime: String::from("video/mp4"),
-        file_path: String::from("/home/m/Videos/clip-demo.mp4"),
+        mime: SharedStr::from("video/mp4"),
+        file_path: SharedStr::from("/home/m/Videos/clip-demo.mp4"),
     };
     let s = push_item(
         &empty_history(),

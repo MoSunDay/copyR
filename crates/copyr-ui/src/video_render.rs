@@ -7,7 +7,8 @@ use copyr_core::{ClipboardItem, VideoMeta};
 use tiny_skia::Pixmap;
 
 use crate::canvas::{
-    blit_rgba_scaled, fill_rounded_rect, rgba, stroke_rounded_rect, HitTarget, ThemePalette, UiRect,
+    blit_rgba_scaled_cached, fill_rounded_rect, rgba, stroke_rounded_rect, HitTarget, ThemePalette,
+    UiRect,
 };
 use crate::main_model::{format_byte_size, format_short_time, DecodedThumb, MainEvent};
 use crate::main_rows::fit_rect;
@@ -48,10 +49,11 @@ pub fn draw_video_card_body(
         h: card.h - 16.0,
     };
     fill_rounded_rect(pixmap, thumb_box, 6.0, pal.surface, scale);
-    if let Some(decoded) = thumbs.get(&item.content_hash) {
+    if let Some(decoded) = thumbs.get(item.content_hash.as_str()) {
         let fitted = fit_rect(decoded.width, decoded.height, thumb_box);
-        blit_rgba_scaled(
+        blit_rgba_scaled_cached(
             pixmap,
+            item.content_hash.as_str(),
             &decoded.rgba,
             decoded.width,
             decoded.height,
@@ -132,10 +134,11 @@ pub fn draw_tray_video_row(
             h: row.h - 10.0,
         };
         fill_rounded_rect(pixmap, tbox, 4.0, pal.surface, scale);
-        if let Some(decoded) = thumbs.get(&item.content_hash) {
+        if let Some(decoded) = thumbs.get(item.content_hash.as_str()) {
             let fitted = fit_rect(decoded.width, decoded.height, tbox);
-            blit_rgba_scaled(
+            blit_rgba_scaled_cached(
                 pixmap,
+                item.content_hash.as_str(),
                 &decoded.rgba,
                 decoded.width,
                 decoded.height,
@@ -246,7 +249,15 @@ pub fn render_video_preview(
     fill_rounded_rect(pixmap, img_box, 6.0, pal.bg, scale);
     if let Some(img) = poster {
         let fitted = fit_rect(img.width, img.height, img_box);
-        blit_rgba_scaled(pixmap, &img.rgba, img.width, img.height, fitted, scale);
+        blit_rgba_scaled_cached(
+            pixmap,
+            item.content_hash.as_str(),
+            &img.rgba,
+            img.width,
+            img.height,
+            fitted,
+            scale,
+        );
     } else {
         draw_text_line(
             pixmap,

@@ -17,5 +17,6 @@ pub use protocol::{
     HistorySummary, IpcError, IpcRequest, IpcResponse, MAX_IPC_LINE_BYTES,
 };
 pub use transport::{
-    send_ipc_request, shutdown_ipc_server, spawn_ipc_server, ServerHandle, DEFAULT_IPC_TIMEOUT,
+    send_ipc_request, shutdown_ipc_server, spawn_ipc_server, spawn_ipc_server_with_lock,
+    ServerHandle, DEFAULT_IPC_TIMEOUT,
 };

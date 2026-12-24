@@ -12,5 +12,6 @@ workspace = true
 [dependencies]
 copyr-core.workspace = true
 image.workspace = true
+png.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true

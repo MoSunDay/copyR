@@ -47,9 +47,12 @@ fn synthetic_screenshot(seed: u8, w: u32, h: u32) -> EncodedScreenshot {
         px[3] = 0xFF;
     }
     let png_bytes = encode_rgba_to_png_fast(&rgba, w, h).expect("encode fast png");
+    let (tw, th, small) = copyr_store::downsample_rgba_box(&rgba, w, h, 320, 240);
+    let thumb_png = encode_rgba_to_png_fast(&small, tw, th).ok();
     EncodedScreenshot {
         content_hash: copyr_core::hash_image_png(&png_bytes),
         png_bytes,
+        thumb_png,
         width: w,
         height: h,
         output_name: String::from("eDP-1"),

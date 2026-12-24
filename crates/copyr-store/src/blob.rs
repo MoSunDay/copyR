@@ -2,15 +2,19 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use copyr_core::{referenced_image_hashes, referenced_thumb_hashes, HistoryState};
 use image::{GenericImageView, ImageFormat};
 
 use crate::paths::{
     blob_path, ensure_store_dirs, thumb_path, GcReport, StoreError, StorePaths,
     DEFAULT_THUMB_MAX_HEIGHT, DEFAULT_THUMB_MAX_WIDTH,
+};
+pub use crate::thumb::{
+    downsample_rgba_box, encode_rgba_png_fast, generate_thumbnail_png, parse_png_dimensions,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -57,43 +61,96 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), StoreError>
     write_res
 }
 
-/// Decode a PNG buffer, return `(thumbnail_png_bytes, original_width, original_height)`.
-pub fn generate_thumbnail_png(
-    png_bytes: &[u8],
-    max_width: u32,
-    max_height: u32,
-) -> Result<(Vec<u8>, u32, u32), StoreError> {
-    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?;
-    let (width, height) = img.dimensions();
-
-    if width <= max_width && height <= max_height {
-        return Ok((png_bytes.to_vec(), width, height));
-    }
-
-    let thumb = img.thumbnail(max_width.max(1), max_height.max(1));
-    let mut out = Cursor::new(Vec::new());
-    thumb.write_to(&mut out, ImageFormat::Png)?;
-    Ok((out.into_inner(), width, height))
-}
-
 /// Store a PNG image blob and its thumbnail under content-addressed paths.
-/// Skips redundant disk writes when both files already exist, while returning `(width, height)`.
+/// Short-circuits via `IHDR` header parse when both files already exist (zero pixel decode).
 pub fn store_image_blob(
     paths: &StorePaths,
     content_hash: &str,
     png_bytes: &[u8],
 ) -> Result<(u32, u32), StoreError> {
-    ensure_store_dirs(paths)?;
     let full_path = blob_path(paths, content_hash)?;
     let preview_path = thumb_path(paths, content_hash)?;
+    let full_exists = full_path.exists();
+    let preview_exists = preview_path.exists();
 
-    let (thumb_bytes, width, height) =
-        generate_thumbnail_png(png_bytes, DEFAULT_THUMB_MAX_WIDTH, DEFAULT_THUMB_MAX_HEIGHT)?;
+    if full_exists && preview_exists {
+        if let Some(dims) = parse_png_dimensions(png_bytes) {
+            return Ok(dims);
+        }
+    }
 
-    if !full_path.exists() {
+    ensure_store_dirs(paths)?;
+    if !full_exists {
         atomic_write_bytes(&full_path, png_bytes)?;
     }
-    if !preview_path.exists() {
+    if !preview_exists {
+        let (thumb_bytes, width, height) =
+            generate_thumbnail_png(png_bytes, DEFAULT_THUMB_MAX_WIDTH, DEFAULT_THUMB_MAX_HEIGHT)?;
+        atomic_write_bytes(&preview_path, &thumb_bytes)?;
+        return Ok((width, height));
+    }
+    if let Some(dims) = parse_png_dimensions(png_bytes) {
+        return Ok(dims);
+    }
+    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?;
+    Ok(img.dimensions())
+}
+
+/// Store a PNG blob and a pre-generated thumbnail PNG directly (zero PNG re-decode).
+pub fn store_image_blob_with_thumb(
+    paths: &StorePaths,
+    content_hash: &str,
+    png_bytes: &[u8],
+    thumb_png: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32), StoreError> {
+    let full_path = blob_path(paths, content_hash)?;
+    let preview_path = thumb_path(paths, content_hash)?;
+    let full_exists = full_path.exists();
+    let preview_exists = preview_path.exists();
+    if full_exists && preview_exists {
+        return Ok((width, height));
+    }
+    ensure_store_dirs(paths)?;
+    if !full_exists {
+        atomic_write_bytes(&full_path, png_bytes)?;
+    }
+    if !preview_exists {
+        atomic_write_bytes(&preview_path, thumb_png)?;
+    }
+    Ok((width, height))
+}
+
+/// Store a PNG blob and build its thumbnail directly from in-memory `RGBA8` (zero PNG re-decode).
+pub fn store_image_blob_with_rgba(
+    paths: &StorePaths,
+    content_hash: &str,
+    png_bytes: &[u8],
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32), StoreError> {
+    let full_path = blob_path(paths, content_hash)?;
+    let preview_path = thumb_path(paths, content_hash)?;
+    let full_exists = full_path.exists();
+    let preview_exists = preview_path.exists();
+    if full_exists && preview_exists {
+        return Ok((width, height));
+    }
+    ensure_store_dirs(paths)?;
+    if !full_exists {
+        atomic_write_bytes(&full_path, png_bytes)?;
+    }
+    if !preview_exists {
+        let (tw, th, small) = downsample_rgba_box(
+            rgba,
+            width,
+            height,
+            DEFAULT_THUMB_MAX_WIDTH,
+            DEFAULT_THUMB_MAX_HEIGHT,
+        );
+        let thumb_bytes = encode_rgba_png_fast(&small, tw, th)?;
         atomic_write_bytes(&preview_path, &thumb_bytes)?;
     }
     Ok((width, height))
@@ -105,17 +162,64 @@ pub fn store_video_poster_thumb(
     content_hash: &str,
     poster_png_bytes: &[u8],
 ) -> Result<(u32, u32), StoreError> {
-    ensure_store_dirs(paths)?;
     let preview_path = thumb_path(paths, content_hash)?;
+    if preview_path.exists() {
+        if let Some(dims) = parse_png_dimensions(poster_png_bytes) {
+            return Ok(dims);
+        }
+    }
+    ensure_store_dirs(paths)?;
     let (thumb_bytes, width, height) = generate_thumbnail_png(
         poster_png_bytes,
         DEFAULT_THUMB_MAX_WIDTH,
         DEFAULT_THUMB_MAX_HEIGHT,
     )?;
-    if !preview_path.exists() {
-        atomic_write_bytes(&preview_path, &thumb_bytes)?;
-    }
+    atomic_write_bytes(&preview_path, &thumb_bytes)?;
     Ok((width, height))
+}
+
+/// Targeted O(k) cleanup for specific evicted/deleted hashes without scanning full directories.
+pub fn remove_unreferenced_blobs_for_hashes(
+    paths: &StorePaths,
+    candidate_image_hashes: &[String],
+    candidate_thumb_hashes: &[String],
+    live_state: &HistoryState,
+) -> GcReport {
+    if candidate_image_hashes.is_empty() && candidate_thumb_hashes.is_empty() {
+        return GcReport::default();
+    }
+    let live_blobs = referenced_image_hashes(live_state);
+    let live_thumbs = referenced_thumb_hashes(live_state);
+    let mut removed_blobs = 0usize;
+    let mut removed_thumbs = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut try_remove = |path: std::path::PathBuf, counter: &mut usize| {
+        if let Ok(meta) = fs::metadata(&path) {
+            if fs::remove_file(&path).is_ok() {
+                *counter += 1;
+                freed_bytes = freed_bytes.saturating_add(meta.len());
+            }
+        }
+    };
+    for hash in candidate_image_hashes {
+        if !live_blobs.contains(hash) {
+            if let Ok(path) = blob_path(paths, hash) {
+                try_remove(path, &mut removed_blobs);
+            }
+        }
+    }
+    for hash in candidate_thumb_hashes {
+        if !live_thumbs.contains(hash) {
+            if let Ok(path) = thumb_path(paths, hash) {
+                try_remove(path, &mut removed_thumbs);
+            }
+        }
+    }
+    GcReport {
+        removed_blobs,
+        removed_thumbs,
+        freed_bytes,
+    }
 }
 
 /// Read the original PNG bytes for an image history item.

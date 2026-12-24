@@ -1,7 +1,7 @@
 //! Pure CopyQ-compatible selection geometry, 1.5x HiDPI coordinate mapping,
 //! double-line contrast border, and fast precomputed overlay rendering.
 
-use crate::frame::{CapturedFrame, PixelRect};
+use crate::frame::PixelRect;
 
 /// Default minimum drag size in physical pixels before confirming a selection.
 pub const DEFAULT_MIN_SELECTION_PX: u32 = 3;
@@ -130,6 +130,10 @@ pub fn step_selection(
             })
         }
         SelectionEvent::PointerUpLeft => {
+            // Bug #1: ignore stray button release from a UI click that launched the overlay.
+            if !drag.dragging {
+                return SelectionTransition::Continue(*drag);
+            }
             let Some(rect) =
                 logical_drag_to_physical_rect(drag, logical_w, logical_h, phys_w, phys_h)
             else {
@@ -147,37 +151,7 @@ pub fn step_selection(
     }
 }
 
-/// Precompute bright and dimmed `ARGB8888` buffers from a captured `RGBA8` frame.
-pub fn precompute_backdrop(frame: &CapturedFrame) -> PrecomputedBackdrop {
-    let len = (frame.width as usize) * (frame.height as usize) * 4;
-    let mut bright_argb = vec![0u8; len];
-    let mut dim_argb = vec![0u8; len];
-
-    for ((src, bright), dim) in frame
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(bright_argb.as_chunks_mut::<4>().0.iter_mut())
-        .zip(dim_argb.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let [r, g, b, _a] = *src;
-        *bright = [b, g, r, 255];
-        *dim = [
-            ((u16::from(b) * 135) >> 8) as u8,
-            ((u16::from(g) * 135) >> 8) as u8,
-            ((u16::from(r) * 135) >> 8) as u8,
-            255,
-        ];
-    }
-
-    PrecomputedBackdrop {
-        width: frame.width,
-        height: frame.height,
-        bright_argb,
-        dim_argb,
-    }
-}
+pub use crate::selection_delta::{precompute_backdrop, precompute_backdrop_for_options};
 
 /// Render the current frozen selection frame into a Wayland `ARGB8888` shared-memory buffer.
 pub fn render_overlay_frame(
@@ -187,7 +161,7 @@ pub fn render_overlay_frame(
     hidpi_scale: f64,
     out_argb: &mut [u8],
 ) {
-    let base = if options.dim_background {
+    let base = if options.dim_background && !backdrop.dim_argb.is_empty() {
         &backdrop.dim_argb
     } else {
         &backdrop.bright_argb
@@ -241,7 +215,7 @@ pub fn render_overlay_frame(
     }
 }
 
-fn draw_rect_outline(
+pub(crate) fn draw_rect_outline(
     buf: &mut [u8],
     w: usize,
     h: usize,
@@ -287,7 +261,7 @@ fn fill_clamped_box(
     }
 }
 
-fn draw_size_badge(
+pub(crate) fn draw_size_badge(
     buf: &mut [u8],
     w: usize,
     h: usize,
@@ -386,5 +360,27 @@ fn glyph_5x7(ch: u8) -> [u8; 7] {
         b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
         b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
         _ => [0x00; 7],
+    }
+}
+
+#[cfg(test)]
+mod click_release_tests {
+    use super::*;
+
+    #[test]
+    fn stray_pointer_up_without_active_drag_does_not_cancel_overlay() {
+        let idle = DragState::default();
+        assert_eq!(
+            step_selection(
+                &idle,
+                SelectionEvent::PointerUpLeft,
+                1920,
+                1080,
+                1920,
+                1080,
+                8
+            ),
+            SelectionTransition::Continue(idle)
+        );
     }
 }

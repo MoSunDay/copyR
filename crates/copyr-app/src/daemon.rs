@@ -1,26 +1,30 @@
 //! Single-instance copyR pure Wayland daemon orchestrating clipboard, SNI tray, IPC, and UI.
 
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use anyhow::Result;
 use copyr_clipboard::{
-    default_monitor_options, default_paste_plan, execute_wayland_paste, make_text_payload,
-    read_current_payload, set_clipboard_payload, shutdown_clipboard, spawn_wayland_clipboard,
-    ClipboardEvent, ClipboardPayload,
+    default_monitor_options, shutdown_clipboard, spawn_wayland_clipboard, ClipboardEvent,
 };
 use copyr_config::{default_config_path, load_config_or_default};
 use copyr_core::ItemContent;
 use copyr_ipc::{
-    default_ipc_paths, send_ipc_request, shutdown_ipc_server, spawn_ipc_server, IpcError,
-    IpcRequest, IpcResponse, DEFAULT_IPC_TIMEOUT,
+    default_ipc_paths, send_ipc_request, shutdown_ipc_server, spawn_ipc_server_with_lock,
+    try_acquire_instance_lock, IpcRequest, IpcResponse, DEFAULT_IPC_TIMEOUT,
 };
 use copyr_store::{default_data_dir, store_paths};
 use copyr_ui::{shutdown_sni_tray, spawn_sni_tray, TrayAction};
 
+use crate::daemon_ops::{
+    apply_reloaded_config, attach_tray_sender, close_main_window_if_open, daemon_lock_err,
+    paste_current_as_plain, spawn_tray_background, step_history_cursor,
+};
 use crate::daemon_state::{
-    activate_item_by_id, apply_clipboard_event, init_daemon_state, run_daemon_screenshot,
-    set_daemon_storing, summarize_history, DaemonState,
+    activate_item_by_id, apply_clipboard_event, init_daemon_state_with_config,
+    run_daemon_screenshot, set_daemon_storing, summarize_history, DaemonState,
 };
 use crate::popup_host::{spawn_prefs_window, spawn_tray_quick_menu};
 use crate::ui_host::spawn_main_window;
@@ -29,50 +33,99 @@ use crate::video_flow::{
     stop_daemon_recording, RecordRequestParams,
 };
 
+static SIGNAL_WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    let fd = SIGNAL_WAKE_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let b = [1u8; 1];
+        // SAFETY: async-signal-safe write to non-blocking self-pipe.
+        let _ = unsafe { libc::write(fd, b.as_ptr().cast(), 1) };
+    }
+}
+
+fn install_shutdown_signal_watcher(shutdown_tx: mpsc::Sender<()>) {
+    let mut fds = [-1i32; 2];
+    // SAFETY: valid 2-int buffer passed to Linux `pipe2`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return;
+    }
+    // SAFETY: freshly created owned pipe fds.
+    let rx_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let tx_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    SIGNAL_WAKE_WRITE_FD.store(tx_fd.as_raw_fd(), Ordering::Release);
+    // SAFETY: installing async-signal-safe C handler for SIGINT/SIGTERM.
+    unsafe {
+        let handler = handle_termination_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    let _ = thread::Builder::new()
+        .name(String::from("copyr-sig-watch"))
+        .spawn(move || {
+            let _keep_tx_alive = tx_fd;
+            let mut pfd = libc::pollfd {
+                fd: rx_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                // SAFETY: valid pollfd on owned self-pipe read end.
+                let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                if rc > 0 {
+                    let _ = shutdown_tx.send(());
+                    break;
+                }
+            }
+        });
+}
+
 /// Run the single-instance copyR pure Wayland daemon (or raise the existing instance's window).
 pub fn run_daemon() -> Result<()> {
     let ipc_paths = default_ipc_paths()?;
+    // Bug #11: acquire single-instance lock BEFORE spawning Wayland clipboard or opening SQLite WAL.
+    let Some(instance_lock) = try_acquire_instance_lock(&ipc_paths)? else {
+        let _ = send_ipc_request(
+            &ipc_paths.socket_path,
+            &IpcRequest::Show,
+            DEFAULT_IPC_TIMEOUT,
+        );
+        return Ok(());
+    };
+
     let cfg_path = default_config_path()?;
     let store_paths = store_paths(default_data_dir()?);
+    // Bug #14: load config BEFORE spawning Wayland clipboard so `max_image_bytes` takes effect.
+    let (initial_cfg, _) = load_config_or_default(&cfg_path);
+    let mut monitor_opts = default_monitor_options();
+    monitor_opts.max_payload_bytes = initial_cfg.history.max_image_bytes as usize;
 
     let (clip_tx, clip_rx) = mpsc::channel::<ClipboardEvent>();
-    let clip_handle = spawn_wayland_clipboard(default_monitor_options(), clip_tx).ok();
+    let clip_handle = spawn_wayland_clipboard(monitor_opts, clip_tx).ok();
 
-    let state = init_daemon_state(cfg_path, store_paths, clip_handle)?;
+    let state = init_daemon_state_with_config(cfg_path, initial_cfg, store_paths, clip_handle)?;
     let initial_storing = state.pipeline.storing_enabled;
     let initial_tray_enabled = state.config.tray.enabled;
     let shared = Arc::new(Mutex::new(state));
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    install_shutdown_signal_watcher(shutdown_tx.clone());
 
-    // Acquire single-instance lock and bind Unix IPC socket before spawning background loops.
     let shared_ipc = Arc::clone(&shared);
     let shutdown_ipc = shutdown_tx.clone();
-    let (_lock, ipc_server) = match spawn_ipc_server(&ipc_paths, move |req| {
-        handle_ipc_request(&shared_ipc, &shutdown_ipc, req)
-    }) {
-        Ok(pair) => pair,
-        Err(IpcError::AlreadyRunning) => {
-            if let Ok(mut st) = shared.lock() {
-                if let Some(clip) = st.clip_handle.take() {
-                    shutdown_clipboard(clip);
+    let (_lock, ipc_server) =
+        match spawn_ipc_server_with_lock(instance_lock, &ipc_paths, move |req| {
+            handle_ipc_request(&shared_ipc, &shutdown_ipc, req)
+        }) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Ok(mut st) = shared.lock() {
+                    if let Some(clip) = st.clip_handle.take() {
+                        shutdown_clipboard(clip);
+                    }
                 }
+                return Err(err.into());
             }
-            let _ = send_ipc_request(
-                &ipc_paths.socket_path,
-                &IpcRequest::Show,
-                DEFAULT_IPC_TIMEOUT,
-            );
-            return Ok(());
-        }
-        Err(err) => {
-            if let Ok(mut st) = shared.lock() {
-                if let Some(clip) = st.clip_handle.take() {
-                    shutdown_clipboard(clip);
-                }
-            }
-            return Err(err.into());
-        }
-    };
+        };
 
     // Start background clipboard ingestion consumer.
     let shared_clip = Arc::clone(&shared);
@@ -86,6 +139,7 @@ pub fn run_daemon() -> Result<()> {
 
     // Start SNI + DBusMenu system tray service (m0-panel / XFCE / KDE).
     let (tray_tx, tray_rx) = mpsc::channel::<TrayAction>();
+    attach_tray_sender(&shared, tray_tx.clone());
     if initial_tray_enabled {
         match spawn_sni_tray(initial_storing, tray_tx) {
             Ok(sni_handle) => {
@@ -106,19 +160,27 @@ pub fn run_daemon() -> Result<()> {
             while let Ok(action) = tray_rx.recv() {
                 match action {
                     TrayAction::ToggleMainWindow => {
-                        spawn_main_window(Arc::clone(&shared_tray), shutdown_tray.clone());
+                        if !close_main_window_if_open(&shared_tray) {
+                            spawn_main_window(Arc::clone(&shared_tray), shutdown_tray.clone());
+                        }
                     }
                     TrayAction::ShowQuickMenu => {
                         spawn_tray_quick_menu(Arc::clone(&shared_tray), shutdown_tray.clone());
                     }
                     TrayAction::Screenshot => {
-                        let _ = run_daemon_screenshot(&shared_tray, false);
+                        let s = Arc::clone(&shared_tray);
+                        spawn_tray_background("copyr-tray-shot", move || {
+                            let _ = run_daemon_screenshot(&s, false);
+                        });
                     }
                     TrayAction::RecordVideo => {
-                        let _ = start_or_toggle_daemon_recording(
-                            &shared_tray,
-                            RecordRequestParams::default(),
-                        );
+                        let s = Arc::clone(&shared_tray);
+                        spawn_tray_background("copyr-tray-rec", move || {
+                            let _ = start_or_toggle_daemon_recording(
+                                &s,
+                                RecordRequestParams::default(),
+                            );
+                        });
                     }
                     TrayAction::CancelRecording => {
                         let _ = cancel_daemon_recording(&shared_tray);
@@ -162,11 +224,20 @@ pub fn handle_ipc_request(
         IpcRequest::Ping => IpcResponse::Ok {
             message: Some(String::from("pong")),
         },
-        IpcRequest::Toggle | IpcRequest::Show | IpcRequest::ShowAtCursor => {
+        IpcRequest::Toggle => {
+            if !close_main_window_if_open(shared) {
+                spawn_main_window(Arc::clone(shared), shutdown_tx.clone());
+            }
+            IpcResponse::Ok { message: None }
+        }
+        IpcRequest::Show | IpcRequest::ShowAtCursor => {
             spawn_main_window(Arc::clone(shared), shutdown_tx.clone());
             IpcResponse::Ok { message: None }
         }
-        IpcRequest::Hide => IpcResponse::Ok { message: None },
+        IpcRequest::Hide => {
+            close_main_window_if_open(shared);
+            IpcResponse::Ok { message: None }
+        }
         IpcRequest::Menu => {
             spawn_tray_quick_menu(Arc::clone(shared), shutdown_tx.clone());
             IpcResponse::Ok { message: None }
@@ -248,7 +319,7 @@ pub fn handle_ipc_request(
         }
         IpcRequest::List { limit } => {
             let Ok(st) = shared.lock() else {
-                return lock_err();
+                return daemon_lock_err();
             };
             IpcResponse::HistoryList {
                 items: summarize_history(&st.history, limit),
@@ -257,16 +328,18 @@ pub fn handle_ipc_request(
         }
         IpcRequest::Read { index } => {
             let Ok(st) = shared.lock() else {
-                return lock_err();
+                return daemon_lock_err();
             };
             match st.history.items.get(index) {
                 Some(item) => match &item.content {
-                    ItemContent::Text { body, .. } => IpcResponse::ItemText { text: body.clone() },
+                    ItemContent::Text { body, .. } => IpcResponse::ItemText {
+                        text: body.to_string(),
+                    },
                     ItemContent::Image { meta } => IpcResponse::ItemImage {
                         width: meta.width,
                         height: meta.height,
                         byte_len: meta.byte_len,
-                        content_hash: item.content_hash.clone(),
+                        content_hash: item.content_hash.to_string(),
                     },
                     ItemContent::Video { meta } => IpcResponse::ItemVideo {
                         width: meta.width,
@@ -275,8 +348,8 @@ pub fn handle_ipc_request(
                         fps: meta.fps,
                         frame_count: meta.frame_count,
                         byte_len: meta.byte_len,
-                        content_hash: item.content_hash.clone(),
-                        file_path: meta.file_path.clone(),
+                        content_hash: item.content_hash.to_string(),
+                        file_path: meta.file_path.to_string(),
                     },
                 },
                 None => IpcResponse::Error {
@@ -307,83 +380,18 @@ pub fn handle_ipc_request(
         IpcRequest::ReloadConfig => {
             if let Ok(mut st) = shared.lock() {
                 let (cfg, _) = load_config_or_default(&st.config_path);
-                st.config = cfg;
+                apply_reloaded_config(&mut st, cfg);
             }
             IpcResponse::Ok {
                 message: Some(String::from("config reloaded")),
             }
         }
         IpcRequest::Exit => {
+            close_main_window_if_open(shared);
             let _ = shutdown_tx.send(());
             IpcResponse::Ok {
                 message: Some(String::from("exiting")),
             }
         }
-    }
-}
-
-fn step_history_cursor(
-    shared: &Arc<Mutex<DaemonState>>,
-    delta: isize,
-    auto_paste: bool,
-) -> IpcResponse {
-    let item_id = {
-        let Ok(mut st) = shared.lock() else {
-            return lock_err();
-        };
-        let len = st.history.items.len();
-        if len == 0 {
-            return IpcResponse::Error {
-                code: String::from("empty"),
-                message: String::from("history is empty"),
-            };
-        }
-        let next_idx = if delta >= 0 {
-            (st.cursor_idx + delta as usize).min(len - 1)
-        } else {
-            st.cursor_idx.saturating_sub((-delta) as usize)
-        };
-        st.cursor_idx = next_idx;
-        st.history.items[next_idx].id
-    };
-    match activate_item_by_id(shared, item_id, auto_paste) {
-        Ok(()) => IpcResponse::Ok { message: None },
-        Err(err) => IpcResponse::Error {
-            code: String::from("activate_failed"),
-            message: err.to_string(),
-        },
-    }
-}
-
-fn paste_current_as_plain(shared: &Arc<Mutex<DaemonState>>) -> IpcResponse {
-    let plain = shared.lock().ok().and_then(|st| {
-        st.clip_handle.as_ref().and_then(|h| {
-            read_current_payload(h)
-                .ok()
-                .flatten()
-                .and_then(|p| match p {
-                    ClipboardPayload::Text { text, .. } => Some(text),
-                    ClipboardPayload::FileUri { path, .. } => Some(path),
-                    ClipboardPayload::ImagePng { .. } => None,
-                })
-        })
-    });
-    if let Some(text) = plain {
-        if let Ok(st) = shared.lock() {
-            if let Some(h) = st.clip_handle.as_ref() {
-                let _ = set_clipboard_payload(h, make_text_payload(text));
-            }
-        }
-        let mut plan = default_paste_plan();
-        plan.activate_pastes = true;
-        let _ = execute_wayland_paste(&plan);
-    }
-    IpcResponse::Ok { message: None }
-}
-
-fn lock_err() -> IpcResponse {
-    IpcResponse::Error {
-        code: String::from("internal"),
-        message: String::from("daemon state lock poisoned"),
     }
 }

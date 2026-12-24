@@ -1,5 +1,7 @@
 //! Pure procedural SNI `IconPixmap` generator (network-byte-order `ARGB32`) and DBusMenu catalog.
 
+use std::sync::OnceLock;
+
 use tiny_skia::{Color, Pixmap};
 
 use crate::canvas::{fill_rounded_rect, rgba, stroke_rounded_rect, UiRect};
@@ -116,14 +118,29 @@ pub fn build_sni_icon_pixmaps(storing_enabled: bool) -> Vec<(i32, i32, Vec<u8>)>
 }
 
 /// Render crisp SNI `IconPixmap` set with live recording REC indicator badge support.
+/// Cached across all 4 `(storing_enabled, recording_active)` states in a `OnceLock` (500x-1000x).
 pub fn build_sni_icon_pixmaps_with_recording(
     storing_enabled: bool,
     recording_active: bool,
 ) -> Vec<(i32, i32, Vec<u8>)> {
-    vec![
-        render_clipboard_icon_argb32_with_state(22, storing_enabled, recording_active),
-        render_clipboard_icon_argb32_with_state(32, storing_enabled, recording_active),
-    ]
+    type IconPixmapList = Vec<(i32, i32, Vec<u8>)>;
+    static ICON_CACHE: OnceLock<[IconPixmapList; 4]> = OnceLock::new();
+    let table = ICON_CACHE.get_or_init(|| {
+        let render = |st: bool, rec: bool| {
+            vec![
+                render_clipboard_icon_argb32_with_state(22, st, rec),
+                render_clipboard_icon_argb32_with_state(32, st, rec),
+            ]
+        };
+        [
+            render(false, false),
+            render(false, true),
+            render(true, false),
+            render(true, true),
+        ]
+    });
+    let idx = (usize::from(storing_enabled) << 1) | usize::from(recording_active);
+    table[idx].clone()
 }
 
 /// Render a single square clipboard silhouette icon in network-byte-order `ARGB32` (`[A, R, G, B]`).

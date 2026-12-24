@@ -6,7 +6,8 @@ use copyr_core::{ClipboardItem, ItemContent, ItemSource};
 use tiny_skia::Pixmap;
 
 use crate::canvas::{
-    blit_rgba_scaled, fill_rounded_rect, stroke_rounded_rect, HitTarget, ThemePalette, UiRect,
+    blit_rgba_scaled_cached, fill_rounded_rect, stroke_rounded_rect, HitTarget, ThemePalette,
+    UiRect,
 };
 use crate::main_editor_render::{render_inline_editor_card, INLINE_EDITOR_HEIGHT};
 use crate::main_model::{
@@ -104,62 +105,97 @@ pub fn draw_history_list(
             continue;
         }
         let is_selected = fidx == state.selected_pos || state.multi_selected_ids.contains(&item.id);
-        draw_card_frame(pixmap, card, orig_idx, item, is_selected, state, scale, pal);
+        draw_single_history_card(
+            pixmap,
+            card,
+            orig_idx,
+            item,
+            is_selected,
+            state,
+            thumbs,
+            scale,
+            pal,
+        );
 
-        let content_x = card.x + 42.0;
-        let content_w = (card.w - 54.0).max(80.0);
-        match &item.content {
-            ItemContent::Text {
-                preview,
-                char_count,
-                line_count,
-                ..
-            } => {
-                draw_text_card_body(
-                    pixmap,
-                    card,
-                    content_x,
-                    content_w,
-                    preview,
-                    *char_count,
-                    *line_count,
-                    item.updated_at_ms,
-                    scale,
-                    pal,
-                );
-            }
-            ItemContent::Image { meta } => {
-                draw_image_card_body(
-                    pixmap,
-                    card,
-                    content_x,
-                    content_w,
-                    item,
-                    meta.width,
-                    meta.height,
-                    meta.byte_len,
-                    thumbs,
-                    scale,
-                    pal,
-                );
-            }
-            ItemContent::Video { meta } => {
-                draw_video_card_body(
-                    pixmap, card, content_x, content_w, item, meta, thumbs, scale, pal,
-                );
-            }
+        let clipped_hit_y0 = card.y.max(area.y);
+        let clipped_hit_y1 = (card.y + card.h).min(area.y + area.h);
+        if clipped_hit_y1 > clipped_hit_y0 {
+            hits.push(HitTarget {
+                rect: UiRect {
+                    x: card.x,
+                    y: clipped_hit_y0,
+                    w: card.w,
+                    h: clipped_hit_y1 - clipped_hit_y0,
+                },
+                event: MainEvent::ClickRow {
+                    filtered_idx: fidx,
+                    ctrl_held: false,
+                    shift_held: false,
+                    double_click: false,
+                },
+            });
         }
-
-        hits.push(HitTarget {
-            rect: card,
-            event: MainEvent::ClickRow {
-                filtered_idx: fidx,
-                ctrl_held: false,
-                shift_held: false,
-                double_click: false,
-            },
-        });
         y += row_h + ROW_GAP;
+    }
+}
+
+/// Render a single non-editing history card into `card` (shared by full render & dirty-row delta).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_single_history_card(
+    pixmap: &mut Pixmap,
+    card: UiRect,
+    orig_idx: usize,
+    item: &ClipboardItem,
+    is_selected: bool,
+    state: &MainViewState,
+    thumbs: &HashMap<String, DecodedThumb>,
+    scale: f32,
+    pal: &ThemePalette,
+) {
+    draw_card_frame(pixmap, card, orig_idx, item, is_selected, state, scale, pal);
+
+    let content_x = card.x + 42.0;
+    let content_w = (card.w - 54.0).max(80.0);
+    match &item.content {
+        ItemContent::Text {
+            preview,
+            char_count,
+            line_count,
+            ..
+        } => {
+            draw_text_card_body(
+                pixmap,
+                card,
+                content_x,
+                content_w,
+                preview,
+                *char_count,
+                *line_count,
+                item.updated_at_ms,
+                scale,
+                pal,
+            );
+        }
+        ItemContent::Image { meta } => {
+            draw_image_card_body(
+                pixmap,
+                card,
+                content_x,
+                content_w,
+                item,
+                meta.width,
+                meta.height,
+                meta.byte_len,
+                thumbs,
+                scale,
+                pal,
+            );
+        }
+        ItemContent::Video { meta } => {
+            draw_video_card_body(
+                pixmap, card, content_x, content_w, item, meta, thumbs, scale, pal,
+            );
+        }
     }
 }
 
@@ -291,10 +327,11 @@ fn draw_image_card_body(
         h: card.h - 16.0,
     };
     fill_rounded_rect(pixmap, thumb_box, 6.0, pal.surface, scale);
-    if let Some(decoded) = thumbs.get(&item.content_hash) {
+    if let Some(decoded) = thumbs.get(item.content_hash.as_str()) {
         let fitted = fit_rect(decoded.width, decoded.height, thumb_box);
-        blit_rgba_scaled(
+        blit_rgba_scaled_cached(
             pixmap,
+            item.content_hash.as_str(),
             &decoded.rgba,
             decoded.width,
             decoded.height,

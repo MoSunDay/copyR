@@ -9,7 +9,7 @@ use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_captu
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
-use crate::frame::{OutputInfo, OutputTransform};
+use crate::frame::{effective_physical_size, OutputInfo, OutputTransform, WlrBufferCandidate};
 
 /// Per-output metadata accumulated from `wl_output` and `zxdg_output_v1`.
 #[derive(Clone, Debug)]
@@ -43,10 +43,7 @@ pub(crate) struct ExtSessionState {
 /// Metadata collected during a `zwlr_screencopy_frame_v1` capture.
 #[derive(Default)]
 pub(crate) struct WlrFrameState {
-    pub shm_format: Option<wl_shm::Format>,
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
+    pub buffers: Vec<WlrBufferCandidate>,
     pub buffer_ready: bool,
     pub y_invert: bool,
     pub frame_ready: bool,
@@ -61,6 +58,7 @@ pub(crate) struct CaptureState {
     pub ext_capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
     pub ext_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
     pub wlr_screencopy_mgr: Option<ZwlrScreencopyManagerV1>,
+    pub wlr_version: u32,
     pub outputs: HashMap<ObjectId, RawOutput>,
     pub output_order: Vec<ObjectId>,
     pub ext: ExtSessionState,
@@ -70,27 +68,29 @@ pub(crate) struct CaptureState {
 /// Convert accumulated `wl_output` + `zxdg_output_v1` metadata into a clean [`OutputInfo`].
 pub(crate) fn finalize_output_info(raw: &RawOutput) -> OutputInfo {
     let scale_fallback = raw.integer_scale.max(1) as f64;
+    let (eff_phys_w, eff_phys_h) =
+        effective_physical_size(raw.physical_width, raw.physical_height, raw.transform);
     let logical_w = if raw.logical_width > 0 {
         raw.logical_width
-    } else if raw.physical_width > 0 {
-        ((raw.physical_width as f64) / scale_fallback).round() as u32
+    } else if eff_phys_w > 0 {
+        ((eff_phys_w as f64) / scale_fallback).round() as u32
     } else {
         0
     };
     let logical_h = if raw.logical_height > 0 {
         raw.logical_height
-    } else if raw.physical_height > 0 {
-        ((raw.physical_height as f64) / scale_fallback).round() as u32
+    } else if eff_phys_h > 0 {
+        ((eff_phys_h as f64) / scale_fallback).round() as u32
     } else {
         0
     };
-    let phys_w = if raw.physical_width > 0 {
-        raw.physical_width
+    let phys_w = if eff_phys_w > 0 {
+        eff_phys_w
     } else {
         logical_w
     };
-    let phys_h = if raw.physical_height > 0 {
-        raw.physical_height
+    let phys_h = if eff_phys_h > 0 {
+        eff_phys_h
     } else {
         logical_h
     };
